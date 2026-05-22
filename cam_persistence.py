@@ -35,7 +35,15 @@ class CamHistoryWriter:
     def session_id(self) -> str:
         return self._session_id
 
-    def set_cam_file(self, path: Path | str | None) -> None:
+    def clear_source(self) -> None:
+        with self._lock:
+            self._session_id = ""
+            self._cam_path = ""
+            self._cam_name = ""
+            self._last_stats_key = ""
+            self._last_stats_at = 0.0
+
+    def set_cam_file(self, path: Path | str | None, *, force_new_session: bool = False) -> None:
         cam_path = ""
         cam_name = ""
         if path:
@@ -48,7 +56,7 @@ class CamHistoryWriter:
 
         started_at = time.time()
         with self._lock:
-            if cam_path == self._cam_path and self._session_id:
+            if cam_path == self._cam_path and self._session_id and not force_new_session:
                 return
             self._cam_path = cam_path
             self._cam_name = cam_name

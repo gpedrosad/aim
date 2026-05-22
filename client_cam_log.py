@@ -286,6 +286,7 @@ class CamEventLog:
         self._seen_text: deque[str] = deque(maxlen=80)
         self._last_move: tuple[int, int] | None = None
         self._last_move_at = 0.0
+        self._stats_packets_seen = 0
         self._skip_move = False
         self.persistence = persistence if persistence is not None else CamHistoryWriter()
 
@@ -295,9 +296,13 @@ class CamEventLog:
         self._seen_text.clear()
         self._last_move = None
         self._last_move_at = 0.0
+        self._stats_packets_seen = 0
 
-    def set_cam_source(self, path: Path | str | None) -> None:
-        self.persistence.set_cam_file(path)
+    def reset_cam_source(self) -> None:
+        self.persistence.clear_source()
+
+    def set_cam_source(self, path: Path | str | None, *, force_new_session: bool = False) -> None:
+        self.persistence.set_cam_file(path, force_new_session=force_new_session)
 
     def record_stats_snapshot(
         self,
@@ -359,7 +364,8 @@ class CamEventLog:
                 self._seen_text.append(event.summary)
             self._events.append(event)
         if stats is not None:
-            self.record_stats_snapshot(stats, source="live")
+            self._stats_packets_seen += 1
+            self.record_stats_snapshot(stats, packets_seen=self._stats_packets_seen, source="live")
         return stats
 
     def bootstrap_file(self, lines: list[str], *, tail: int = BOOTSTRAP_EVENT_LINES) -> None:

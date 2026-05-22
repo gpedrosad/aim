@@ -217,6 +217,9 @@ class CamStatsWatcher:
             self._offset = 0
             self._packets_seen = 0
             self.stats = PlayerStatsReading()
+            if self.event_log is not None:
+                self.event_log.clear()
+                self.event_log.reset_cam_source()
             dirs = ", ".join(str(d) for d in cam_watch_directories()) or "ninguna"
             self._message = f"Activa grabacion CAM en el juego. Carpetas: {dirs}"
             return CamStatsStatus(
@@ -251,7 +254,7 @@ class CamStatsWatcher:
             self._packets_seen = 0
             self.stats = PlayerStatsReading()
             log.clear()
-            log.set_cam_source(path)
+            log.set_cam_source(path, force_new_session=True)
 
         if size > self._offset:
             try:
