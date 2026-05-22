@@ -1,0 +1,11 @@
+# Entorno local
+.venv/
+__pycache__/
+*.py[cod]
+
+# App generada (se crea con build_app.sh)
+*.app/
+
+# Logs y basura de macOS
+debug.log
+.DS_Store

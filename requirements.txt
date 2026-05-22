@@ -1,0 +1,5 @@
+# Opcional: solo si quieres la versión con hotkeys globales (F9/Esc).
+# En macOS puede requerir Python de Homebrew:
+#   brew install python
+#   pip3 install pynput
+pynput>=1.7.6
