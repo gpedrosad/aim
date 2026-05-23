@@ -27,6 +27,21 @@ KEY_OPTIONS: list[tuple[str, int]] = [
     ("Enter", 36),
 ]
 
+FUNCTION_KEY_OPTIONS: list[tuple[str, int]] = [
+    ("F1", 122),
+    ("F2", 120),
+    ("F3", 99),
+    ("F4", 118),
+    ("F5", 96),
+    ("F6", 97),
+    ("F7", 98),
+    ("F8", 100),
+    ("F9", 101),
+    ("F10", 109),
+    ("F11", 103),
+    ("F12", 111),
+]
+
 ASCII_KEY_CODES: dict[str, int] = {
     "a": 0,
     "b": 11,
@@ -79,6 +94,22 @@ def _tap_key(key_code: int, hold_delay: float = 0.03) -> None:
 
 def press_key(key_code: int) -> None:
     _tap_key(key_code, hold_delay=0.03)
+
+
+# Flechas (movimiento en cliente Tibia/OT). macOS virtual key codes.
+ARROW_KEY_CODES: dict[str, int] = {
+    "left": 123,
+    "right": 124,
+    "down": 125,
+    "up": 126,
+}
+
+
+def press_arrow(direction: str) -> None:
+    code = ARROW_KEY_CODES.get(direction.strip().lower())
+    if code is None:
+        raise ValueError(f"Dirección desconocida: {direction!r}")
+    press_key(code)
 
 
 # Logout tipico en cliente Tibia/OT: Ctrl+L (vuelve a lista de personajes).

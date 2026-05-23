@@ -1,0 +1,18 @@
+{
+  "exe": "ramonia_gl.exe",
+  "pe_image_base": "0x400000",
+  "note": "RVAs extraídos de RamoniaSpring26 2/ramonia_gl.exe (PE32). Frida usa module.base + rva.",
+  "rva": {
+    "protocol_send": "0x19d740",
+    "protocol_xtea_send": "0x304360",
+    "connection_wsasend": "0x1df9f0",
+    "output_message_add_u8": "0x774a0",
+    "output_message_check": "0x776870"
+  },
+  "output_message": {
+    "buffer_offset": 8,
+    "write_pos_offset": 20,
+    "header_size": 2,
+    "comment": "Offsets OTClient típicos; se auto-calibran al ver un paquete manual 0xC0/0xA1."
+  }
+}

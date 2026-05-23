@@ -1,32 +1,25 @@
 {
-  "battle_region": {
-    "x": 0,
-    "y": 80,
-    "width": 180,
-    "height": 440,
-    "row_height": 22
-  },
-  "mana_region": {
-    "x": 91,
-    "y": 164,
-    "width": 70,
-    "height": 23,
-    "source": "auto"
-  },
   "target_window": {
     "owner_name": "wine64",
-    "title": "Ramonia - Zalo Reyes",
+    "title": "Ramonia",
     "pid": 71237,
-    "x": 162,
-    "y": 144,
-    "width": 908,
+    "x": 53,
+    "y": 134,
+    "width": 906,
     "height": 767
   },
-  "hp_region": {
-    "x": 91,
-    "y": 135,
-    "width": 70,
-    "height": 23,
-    "source": "mana_offset"
+  "auto_attack": {
+    "enabled": true,
+    "mode": "inject",
+    "cooldown_ms": 800,
+    "battle_offset_x": 863,
+    "battle_offset_y": 660,
+    "map_center_x": 450,
+    "map_center_y": 380,
+    "tile_px": 32,
+    "double_click_battle": true,
+    "attack_key_code": 49,
+    "use_attack_key": true,
+    "require_cam_target": true
   }
 }

@@ -21,7 +21,7 @@ def _iso_time(ts: float) -> str:
 
 
 class CamHistoryWriter:
-    def __init__(self, base_dir: Path | None = None, *, stats_keepalive_s: float = 15.0) -> None:
+    def __init__(self, base_dir: Path | None = None, *, stats_keepalive_s: float = 1.0) -> None:
         self.base_dir = (base_dir or HISTORY_DIR).resolve()
         self.stats_keepalive_s = max(1.0, float(stats_keepalive_s))
         self._lock = Lock()

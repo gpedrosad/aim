@@ -3,3 +3,6 @@
 #   brew install python
 #   pip3 install pynput
 pynput>=1.7.6
+
+# Tests: pytest tests/  (desde macro/)
+pytest>=8.0

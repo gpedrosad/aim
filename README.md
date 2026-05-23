@@ -1,25 +1,34 @@
-# Ramonia Macro
+# Bot Ramonia — macro + inject protocolo
 
-Bot de entrenamiento para Ramonia (macOS): mana, battle, recorder mouse, stats y log vía `.cam`.
+Repo del macro `.cam` y pipeline de **auto ataque por protocolo** (Frida pre-XTEA).
 
-## Requisitos
+## Windows (recomendado para inject)
 
-- macOS con Python 3.12 (Homebrew recomendado)
-- Permisos de **Accesibilidad** y **Grabación de pantalla** para Ramonia
+1. Cloná este repo en el PC Windows.
+2. Seguí **[WINDOWS_PLAYBOOK_AUTO_ATAQUE.md](WINDOWS_PLAYBOOK_AUTO_ATAQUE.md)** paso a paso.
 
-## Uso
-
-```bash
-./run.command
+```powershell
+git clone https://github.com/gpedrosad/botramo.git
+cd botramo
+# Ver playbook → A0 Setup … A6 Validate
+.\tools\frida_probe.ps1
 ```
 
-O manualmente:
+## macOS
 
-```bash
-./build_app.sh
-open Ramonia.app
+- UI nativa: `build_app.sh` → Macro Ramonia.app
+- Auto ataque por `.cam` (teclado): funciona.
+- **Inyectar (.cam) + Frida:** bloqueado en Porting Kit → ver `tools/MACOS_PORTING_KIT.md`
+
+## Estructura
+
+```
+botramo/                 ← este repo (abrís acá en Cursor)
+├── tools/               Frida + scripts inject
+├── docs/                Protocolo CAM
+├── windows_inject_worker.py
+├── win_game.py
+└── protocol_outbound.py
 ```
 
-## Configuración
-
-`macro_config.json` guarda regiones y ventana objetivo. Activa grabación **CAM** en el cliente para HP/mana en vivo.
+El juego (`ramonia_gl.exe` + `data/`) **no** va en el repo — lo instalás aparte en Windows.

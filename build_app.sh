@@ -16,7 +16,7 @@ if [[ ! -x "$PYTHON" ]]; then
   fi
 fi
 
-"$PYTHON" -m pip install -q pyobjc-framework-Cocoa pyobjc-framework-Quartz pyobjc-framework-ApplicationServices pyobjc-framework-Vision
+"$PYTHON" -m pip install -q pyobjc-framework-Cocoa pyobjc-framework-Quartz pyobjc-framework-ApplicationServices
 
 echo "Creando $APP_NAME.app ..."
 rm -rf "$APP_DIR"
@@ -58,8 +58,6 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <true/>
     <key>NSAccessibilityUsageDescription</key>
     <string>Ramonia necesita Accesibilidad para simular teclas y clics en el juego.</string>
-    <key>NSScreenCaptureUsageDescription</key>
-    <string>Ramonia necesita capturar la lista Battle para detectar criaturas.</string>
 </dict>
 </plist>
 PLIST

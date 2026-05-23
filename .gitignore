@@ -9,3 +9,12 @@ __pycache__/
 # Logs y basura de macOS
 debug.log
 .DS_Store
+
+# Historial CAM local (grande, no subir)
+cam_history/
+
+# Cola inject en records del juego (runtime)
+inject_queue.jsonl
+inject_pending.hex
+inject_hook_state.json
+inject_calibrate.log
