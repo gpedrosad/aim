@@ -483,6 +483,7 @@ class AimStandaloneApp(NSObject):
         self.probe_button = None
         self.copy_state_button = None
         self.copy_debug_button = None
+        self.delay_value_label = None
         self.set_rune_item_button = None
         self.zone_action_buttons: list[NSButton] = []
         self.overlay_window = None
@@ -685,17 +686,40 @@ class AimStandaloneApp(NSObject):
             if action == "setRuneItemArea:":
                 self.set_rune_item_button = btn
 
+        delay_row_y = WIN_H - 236
+        right.addSubview_(
+            make_label(
+                "Delay runa->target:",
+                PAD,
+                delay_row_y + 4,
+                118,
+                size=11,
+                color=NSColor.secondaryLabelColor(),
+            )
+        )
+        delay_specs = (
+            ("-10", PAD + 126, 46, "delayTargetMinus10:"),
+            ("-1", PAD + 180, 42, "delayTargetMinus1:"),
+            ("+1", PAD + 320, 42, "delayTargetPlus1:"),
+            ("+10", PAD + 370, 46, "delayTargetPlus10:"),
+        )
+        for title, x_pos, width, action in delay_specs:
+            right.addSubview_(make_button(title, x_pos, delay_row_y, width, action, self))
+        delay_value = make_label("35 ms", PAD + 232, delay_row_y + 4, 78, size=12, bold=True)
+        right.addSubview_(delay_value)
+        self.delay_value_label = delay_value
+
         hotkey_hint = make_label(
             "Tecla 5: click derecho en item/runa -> click izquierdo al target. Si no ve rojo, cae a .cam.",
             PAD,
-            WIN_H - 234,
+            WIN_H - 268,
             WIN_W - right_x - 2 * PAD,
             size=10,
             color=NSColor.secondaryLabelColor(),
         )
         right.addSubview_(hotkey_hint)
 
-        scroll = NSScrollView.alloc().initWithFrame_(NSMakeRect(PAD, PAD, WIN_W - right_x - 2 * PAD, WIN_H - 252))
+        scroll = NSScrollView.alloc().initWithFrame_(NSMakeRect(PAD, PAD, WIN_W - right_x - 2 * PAD, WIN_H - 286))
         scroll.setHasVerticalScroller_(True)
         scroll.setAutohidesScrollers_(True)
         scroll.setBorderType_(NSBezelBorder)
@@ -711,6 +735,7 @@ class AimStandaloneApp(NSObject):
 
         self._update_probe_button()
         self._update_zone_action_buttons()
+        self._update_delay_controls()
         _log("_build_window done")
 
     @objc.python_method
@@ -727,6 +752,13 @@ class AimStandaloneApp(NSObject):
             btn.setEnabled_(enabled)
         if self.set_rune_item_button is not None:
             self.set_rune_item_button.setEnabled_(enabled and self._pending_rune_item_preview_ready())
+
+    @objc.python_method
+    def _update_delay_controls(self) -> None:
+        if self.delay_value_label is None:
+            return
+        delay_ms = max(int(getattr(self._current_settings(), "screen_target_apply_delay_ms", 35) or 35), 0)
+        self.delay_value_label.setStringValue_(f"{delay_ms} ms")
 
     @objc.python_method
     def _update_battle_hint_buttons(self) -> None:
@@ -1473,6 +1505,40 @@ class AimStandaloneApp(NSObject):
         self.feedback_label.setTextColor_(color)
 
     @objc.python_method
+    def _persist_screen_target_apply_delay_ms(self, delay_ms: int, *, source: str) -> None:
+        delay_ms = max(int(delay_ms), 0)
+        try:
+            settings = load_auto_attack_settings()
+            settings.screen_target_apply_delay_ms = delay_ms
+            save_auto_attack_settings(settings)
+        except OSError as exc:
+            self._history_event(
+                "screen_target_delay_update_failed",
+                f"No se pudo guardar delay runa->target: {exc}",
+                delay_source=source,
+                delay_ms=delay_ms,
+            )
+            self._set_feedback(f"No se pudo guardar delay runa->target: {exc}", ok=False)
+            return
+        if self.last_snapshot is not None:
+            self.last_snapshot.settings.screen_target_apply_delay_ms = delay_ms
+        self._history_event(
+            "screen_target_delay_update",
+            f"Delay runa->target -> {delay_ms} ms",
+            delay_source=source,
+            delay_ms=delay_ms,
+        )
+        self._update_delay_controls()
+        self._render_current_state()
+        self._set_feedback(f"Delay runa->target ajustado a {delay_ms} ms.", ok=True)
+        self._request_refresh("screen_target_delay_update")
+
+    @objc.python_method
+    def _adjust_screen_target_apply_delay_ms(self, delta: int, *, source: str) -> None:
+        current = max(int(getattr(self._current_settings(), "screen_target_apply_delay_ms", 35) or 35), 0)
+        self._persist_screen_target_apply_delay_ms(current + int(delta), source=source)
+
+    @objc.python_method
     def _screen_target_flow_state(self, snapshot, screen_target_visual) -> dict[str, object]:
         target_label = snapshot.target.label() if snapshot.target.is_valid() else "Sin ventana fijada"
         screen_target_region_obj = screen_target_region(snapshot.target, snapshot.settings)
@@ -2103,6 +2169,18 @@ class AimStandaloneApp(NSObject):
     def refresh_(self, _sender) -> None:
         self._request_refresh("manual")
 
+    def delayTargetMinus10_(self, _sender) -> None:
+        self._adjust_screen_target_apply_delay_ms(-10, source="button_minus_10")
+
+    def delayTargetMinus1_(self, _sender) -> None:
+        self._adjust_screen_target_apply_delay_ms(-1, source="button_minus_1")
+
+    def delayTargetPlus1_(self, _sender) -> None:
+        self._adjust_screen_target_apply_delay_ms(1, source="button_plus_1")
+
+    def delayTargetPlus10_(self, _sender) -> None:
+        self._adjust_screen_target_apply_delay_ms(10, source="button_plus_10")
+
     def copyState_(self, _sender) -> None:
         text = self.last_rendered_body or (str(self.text_view.string()) if self.text_view is not None else "")
         ok = self._copy_text_to_pasteboard(text)
@@ -2525,6 +2603,7 @@ class AimStandaloneApp(NSObject):
     def _render_current_state(self) -> None:
         if self.text_view is None or self.status_label is None:
             return
+        self._update_delay_controls()
         if self.last_snapshot is None:
             self.last_screen_target_flow = None
             self.status_label.setStringValue_("Screen target no disponible.")

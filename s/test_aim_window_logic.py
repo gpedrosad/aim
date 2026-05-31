@@ -187,6 +187,9 @@ class AimWindowLogicTests(unittest.TestCase):
         self.assertIn("Monitor hotkey:", aim_text)
         self.assertIn("Mouse->Item siembra slot fijo", aim_text)
         self.assertIn("Punto click item/runa:", aim_text)
+        self.assertIn("Delay runa->target:", aim_text)
+        self.assertIn("delayTargetMinus10_", aim_text)
+        self.assertIn("delayTargetPlus10_", aim_text)
 
     def test_macro_native_launches_aim_standalone(self) -> None:
         source = Path(__file__).resolve().parents[1] / "macro_native.py"
