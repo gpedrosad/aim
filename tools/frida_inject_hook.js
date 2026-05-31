@@ -29,7 +29,10 @@ const state = {
   sendFn: null,
   hooked: false,
   lastPending: "",
+  lastInjectOk: false,
   injectCount: 0,
+  protocolLogged: false,
+  waitingLogged: false,
 };
 
 function log(msg) {
@@ -120,6 +123,24 @@ function readPendingLines() {
   }
 }
 
+const OUTBOUND_OPCODES = [0x1e, 0xa0, 0x32, 0x45, 0xc0, 0xa1];
+
+function isPlausibleOutboundOpcode(byte) {
+  return OUTBOUND_OPCODES.indexOf(byte) >= 0;
+}
+
+function validateBufferOffset(msgObj, off) {
+  if (off < 2 || off > 96) {
+    return false;
+  }
+  try {
+    const b0 = msgObj.add(off).readU8();
+    return isPlausibleOutboundOpcode(b0);
+  } catch (e) {
+    return false;
+  }
+}
+
 function scanBufferOffset(msgObj, opcodeByte) {
   const scanLen = 128;
   try {
@@ -140,9 +161,26 @@ function scanBufferOffset(msgObj, opcodeByte) {
 }
 
 function tryCalibrateFromBuffer(msgObj) {
+  const defaultOff =
+    (state.addrs &&
+      state.addrs.output_message &&
+      state.addrs.output_message.buffer_offset) ||
+    8;
+  if (validateBufferOffset(msgObj, defaultOff)) {
+    state.bufferOffset = defaultOff;
+    if (state.addrs && state.addrs.output_message) {
+      state.writePosOffset = state.addrs.output_message.write_pos_offset || 20;
+      state.headerSize = state.addrs.output_message.header_size || 2;
+    }
+    log("calibrado bufferOffset=" + defaultOff + " (default validado)");
+    saveState();
+    return true;
+  }
+
   const offC0 = scanBufferOffset(msgObj, 0xc0);
   const offA1 = scanBufferOffset(msgObj, 0xa1);
-  const off = offC0 >= 0 ? offC0 : offA1;
+  const offPing = scanBufferOffset(msgObj, 0x1e);
+  const off = offC0 >= 0 ? offC0 : offA1 >= 0 ? offA1 : offPing;
   if (off >= 0) {
     state.bufferOffset = off;
     if (state.addrs && state.addrs.output_message) {
@@ -152,17 +190,27 @@ function tryCalibrateFromBuffer(msgObj) {
     log(
       "calibrado bufferOffset=" +
         off +
-        " (opcode " +
-        (offC0 >= 0 ? "0xC0" : "0xA1") +
+        " (escaneo opcode " +
+        (offC0 >= 0 ? "0xC0" : offA1 >= 0 ? "0xA1" : "0x1E") +
         ")"
     );
     saveState();
     return true;
   }
+
+  for (let off = 0; off <= 64; off += 1) {
+    if (validateBufferOffset(msgObj, off)) {
+      state.bufferOffset = off;
+      log("calibrado bufferOffset=" + off + " (escaneo amplio)");
+      saveState();
+      return true;
+    }
+  }
   return false;
 }
 
 function captureSendContext(ctx) {
+  const wasNull = !state.protocol || state.protocol.isNull();
   state.protocol = ptr(ctx.ecx);
   try {
     const msgRef = ctx.esp.add(4).readPointer();
@@ -174,6 +222,11 @@ function captureSendContext(ctx) {
     tryCalibrateFromBuffer(msgObj);
   } catch (e) {
     log("capture error: " + e);
+  }
+  if (wasNull && state.protocol && !state.protocol.isNull()) {
+    log("Protocol* capturado (auto) — inject listo");
+    state.waitingLogged = false;
+    saveState();
   }
 }
 
@@ -223,11 +276,13 @@ function buildMessageFromHex(lines) {
 
 function injectPendingLines(lines) {
   if (!state.sendFn) {
-    log("send no listo — atacá manualmente una vez (0xC0/0xA1) para calibrar");
     return false;
   }
   if (!state.protocol || state.protocol.isNull()) {
-    log("sin Protocol* — hacé un target/ataque manual en el juego primero");
+    if (!state.waitingLogged) {
+      log("esperando tráfico del juego (movel un paso o esperá ping)...");
+      state.waitingLogged = true;
+    }
     return false;
   }
 
@@ -246,18 +301,24 @@ function injectPendingLines(lines) {
     }
   }
   saveState();
+  state.lastInjectOk = true;
   return true;
 }
 
 function pollPending() {
   const lines = readPendingLines();
   const text = lines.join("\n");
-  if (text && text !== state.lastPending) {
+  const pendingChanged = text && text !== state.lastPending;
+  const canRetry = text && !state.lastInjectOk && state.protocol && !state.protocol.isNull();
+  if (pendingChanged) {
     state.lastPending = text;
+    state.lastInjectOk = false;
     log("inject_pending.hex (" + lines.length + " pkt):");
     lines.forEach(function (l) {
       log("  > " + l);
     });
+  }
+  if (text && (pendingChanged || canRetry)) {
     injectPendingLines(lines);
   }
   setTimeout(pollPending, POLL_MS);
@@ -273,15 +334,18 @@ function hookProtocolSend() {
   Interceptor.attach(addr, {
     onEnter: function (args) {
       captureSendContext(this.context);
-      try {
-        const msgRef = this.context.esp.add(4).readPointer();
-        const msgObj = msgRef.readPointer();
-        const off = state.bufferOffset;
-        const b0 = msgObj.add(off).readU8();
-        const b1 = msgObj.add(off + 1).readU8();
-        log("send opcode=0x" + b0.toString(16) + " sub=0x" + b1.toString(16));
-      } catch (e) {
-        /* ignore */
+      if (!state.protocolLogged) {
+        try {
+          const msgRef = this.context.esp.add(4).readPointer();
+          const msgObj = msgRef.readPointer();
+          const off = state.bufferOffset;
+          const b0 = msgObj.add(off).readU8();
+          const b1 = msgObj.add(off + 1).readU8();
+          log("primer send opcode=0x" + b0.toString(16) + " sub=0x" + b1.toString(16));
+          state.protocolLogged = true;
+        } catch (e) {
+          /* ignore */
+        }
       }
     },
   });
@@ -340,9 +404,17 @@ function init() {
   }
 
   const saved = loadJson(CALIBRATION);
-  if (saved && saved.bufferOffset) {
+  if (saved && saved.bufferOffset !== undefined) {
     state.bufferOffset = saved.bufferOffset;
     log("restaurado bufferOffset=" + state.bufferOffset + " desde " + CALIBRATION);
+  }
+  if (saved && saved.protocol && !ptr(saved.protocol).isNull()) {
+    try {
+      state.protocol = ptr(saved.protocol);
+      log("restaurado Protocol* desde sesión previa (validá con un paso en juego)");
+    } catch (e) {
+      /* pointer inválido tras reinicio del cliente */
+    }
   }
 
   log("records=" + RECORDS_DIR);
@@ -350,7 +422,7 @@ function init() {
   hookProtocolSend();
   hookWs2ForDebug();
   pollPending();
-  log("listo — activá CAM + modo Inyectar; atacá manual 1× si falla calibración");
+  log("listo — worker ataca solo; movel un paso si el inject tarda en arrancar");
 }
 
 init();

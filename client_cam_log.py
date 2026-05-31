@@ -6,6 +6,7 @@ import json
 import re
 import time
 from collections import Counter, deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from client_cam_creatures import (
     OP_CREATURE_TURN,
     OP_EXTENDED_CLIENT,
     OP_SELF_MOVE,
+    MapCreature,
     VisibleCreatureTracker,
     _read_self_move_at,
     _select_self_moves,
@@ -457,10 +459,9 @@ def _embedded_creature_packet(payload: bytes, offset: int) -> bytes | None:
 
 def _embedded_stats_packet(payload: bytes, offset: int) -> bytes | None:
     remaining = len(payload) - offset
-    if remaining < 5:
+    if remaining < PLAYER_STATS_PACKET_LEN:
         return None
-    size = min(remaining, PLAYER_STATS_PACKET_LEN)
-    probe = payload[offset : offset + size]
+    probe = payload[offset : offset + PLAYER_STATS_PACKET_LEN]
     if stats_from_player_stats_packet(probe) is None:
         return None
     return probe
@@ -955,6 +956,22 @@ class CamEventLog:
         self._source_path = ""
         self.visible = VisibleCreatureTracker()
         self.persistence = persistence if persistence is not None else CamHistoryWriter()
+        self.on_guard_signal: Callable[..., None] | None = None
+        self.on_player_appeared: Callable[[MapCreature], None] | None = None
+        self._pending_guard_signals: list[tuple[MapCreature | None, int | None, bytes | None]] = []
+
+    def _emit_guard_signal(
+        self,
+        creature: MapCreature | None,
+        opcode: int | None,
+        payload: bytes | None,
+    ) -> None:
+        self._pending_guard_signals.append((creature, opcode, payload))
+
+    def drain_guard_signals(self) -> list[tuple[MapCreature | None, int | None, bytes | None]]:
+        pending = self._pending_guard_signals
+        self._pending_guard_signals = []
+        return pending
 
     def clear(self) -> None:
         self._events.clear()
@@ -967,6 +984,7 @@ class CamEventLog:
         self._last_move_at = 0.0
         self._stats_packets_seen = 0
         self.visible.clear()
+        self._pending_guard_signals = []
 
     def reset_cam_source(self) -> None:
         self._source_path = ""
@@ -1042,6 +1060,13 @@ class CamEventLog:
                 continue
             self._packet_counts[(direction, payload[0])] += 1
 
+            if (
+                persist
+                and direction == "in"
+                and payload[0] in (OP_CREATURE_ADD, OP_CREATURE_TURN)
+            ):
+                self._emit_guard_signal(None, payload[0], payload)
+
             move_event = None
             if update_self_pos and direction == "in" and payload[0] == OP_SELF_MOVE:
                 move_event = self._maybe_move_event(payload, now=now)
@@ -1067,6 +1092,8 @@ class CamEventLog:
                 creature = change.creature
                 if not should_track_named(creature):
                     continue
+                if persist and change.is_new:
+                    self._emit_guard_signal(creature, None, None)
                 prefix = "" if change.is_new else "↻ "
                 kind = "jugador" if creature.is_player else "criatura"
                 packet_events.append(

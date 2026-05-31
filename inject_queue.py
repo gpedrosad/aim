@@ -7,11 +7,16 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from client_cam_hp import CAM_WATCH_DIRS
 from protocol_outbound import OutboundPacket, attack_sequence
 
 INJECT_QUEUE_NAME = "inject_queue.jsonl"
 INJECT_PENDING_NAME = "inject_pending.hex"
+
+
+def _cam_watch_dirs() -> list[Path]:
+    from client_cam_hp import CAM_WATCH_DIRS
+
+    return CAM_WATCH_DIRS
 
 
 @dataclass(frozen=True)
@@ -47,7 +52,7 @@ def records_dir_from_cam(cam_path: str | Path | None) -> Path | None:
         parent = Path(cam_path).expanduser().resolve().parent
         if parent.is_dir() and parent.name == "records":
             return parent
-    for candidate in CAM_WATCH_DIRS:
+    for candidate in _cam_watch_dirs():
         path = Path(candidate).expanduser()
         if path.is_dir():
             return path

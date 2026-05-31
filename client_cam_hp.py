@@ -169,6 +169,7 @@ def last_stats_from_cam_file(
     *,
     chunk_bytes: int = CAM_TAIL_SCAN_BYTES,
     max_scan_bytes: int | None = CAM_MAX_STATS_SCAN_BYTES,
+    require_full_packet: bool = True,
 ) -> PlayerStatsReading | None:
     """Ultimo paquete 0xA0 valido en el .cam (puede estar lejos del final del archivo)."""
     try:
@@ -205,14 +206,14 @@ def last_stats_from_cam_file(
             line_suffix = lines.pop(0)
 
         for line in reversed(lines):
-            parsed = stats_from_cam_line(line)
+            parsed = stats_from_cam_line(line, require_full_packet=require_full_packet)
             if parsed is not None:
                 return parsed
 
         end = start
 
     if line_suffix:
-        parsed = stats_from_cam_line(line_suffix)
+        parsed = stats_from_cam_line(line_suffix, require_full_packet=require_full_packet)
         if parsed is not None:
             return parsed
     return None
@@ -286,18 +287,27 @@ def stats_from_player_stats_packet(payload: bytes) -> PlayerStatsReading | None:
     return stats
 
 
-def stats_packets_from_payload(payload: bytes) -> list[PlayerStatsReading]:
+def stats_packets_from_payload(
+    payload: bytes,
+    *,
+    require_full_packet: bool = False,
+) -> list[PlayerStatsReading]:
     """Extrae todos los paquetes 0xA0 validos, incluso si vienen embebidos."""
     if not payload:
         return []
 
     parsed_packets: list[PlayerStatsReading] = []
-    top_level = stats_from_player_stats_packet(payload)
+    if not require_full_packet or len(payload) >= PLAYER_STATS_PACKET_LEN:
+        top_level = stats_from_player_stats_packet(payload)
+    else:
+        top_level = None
     if top_level is not None:
         parsed_packets.append(top_level)
 
     for offset in range(1, len(payload) - 4):
         if payload[offset] != OPCODE_PLAYER_STATS:
+            continue
+        if require_full_packet and (len(payload) - offset) < PLAYER_STATS_PACKET_LEN:
             continue
         parsed = stats_from_player_stats_packet(
             payload[offset : offset + PLAYER_STATS_PACKET_LEN]
@@ -307,7 +317,11 @@ def stats_packets_from_payload(payload: bytes) -> list[PlayerStatsReading]:
     return parsed_packets
 
 
-def stats_from_cam_line(line: str) -> PlayerStatsReading | None:
+def stats_from_cam_line(
+    line: str,
+    *,
+    require_full_packet: bool = True,
+) -> PlayerStatsReading | None:
     """Stats desde lineas entrantes, con soporte para 0xA0 top-level o embebido."""
     line = line.strip()
     if not line.startswith("< "):
@@ -318,12 +332,12 @@ def stats_from_cam_line(line: str) -> PlayerStatsReading | None:
     payload = parse_cam_payload(parts[2])
     if payload is None or not payload:
         return None
-    packets = stats_packets_from_payload(payload)
+    packets = stats_packets_from_payload(payload, require_full_packet=require_full_packet)
     return packets[-1] if packets else None
 
 
 def ingest_cam_line(line: str) -> PlayerStatsReading | None:
-    return stats_from_cam_line(line)
+    return stats_from_cam_line(line, require_full_packet=True)
 
 
 def iter_cam_lines_from_bytes(data: bytes, pending: str) -> tuple[list[str], str]:
@@ -355,6 +369,19 @@ class CamStatsWatcher:
         self._last_stats_keepalive_at = 0.0
         self._bootstrapped_path = ""
         self.event_log = None
+        self._on_guard_signal = None
+        self._last_live_lines: list[str] = []
+
+    def set_on_guard_signal(self, callback) -> None:
+        self._on_guard_signal = callback
+        if self.event_log is not None:
+            self.event_log.on_guard_signal = callback
+
+    def set_on_player_appeared(self, callback) -> None:
+        self.set_on_guard_signal(callback)
+
+    def last_live_lines(self) -> list[str]:
+        return list(self._last_live_lines)
 
     def _debug_state(self, key: str, message: str) -> None:
         debug_log.log_state(f"cam.{key}", f"cam {message}")
@@ -399,6 +426,8 @@ class CamStatsWatcher:
             from client_cam_log import CamEventLog
 
             self.event_log = CamEventLog()
+            if self._on_guard_signal is not None:
+                self.event_log.on_guard_signal = self._on_guard_signal
         return self.event_log
 
     @property
@@ -590,6 +619,7 @@ class CamStatsWatcher:
             self._last_growth_at = time.monotonic()
             grew = True
             lines, self._pending_line = iter_cam_lines_from_bytes(chunk, self._pending_line)
+            self._last_live_lines = lines
             self._ingest_lines(lines, log)
             self._debug_growth(
                 path,
@@ -598,6 +628,8 @@ class CamStatsWatcher:
                 stats_delta=self._packets_seen - previous_packets_seen,
                 had_pending=had_pending,
             )
+        else:
+            self._last_live_lines = []
 
         if not self.stats.has_hp() and self._packets_seen == 0:
             cam_key = str(path)

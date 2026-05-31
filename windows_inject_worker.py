@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Worker Windows: lee .cam en vivo y escribe inject_pending.hex (sin UI macOS)."""
+"""Worker Windows: loop de combate inject (descubrir → enganchar → mantener → soltar)."""
 
 from __future__ import annotations
 
@@ -9,52 +9,23 @@ import sys
 import time
 from pathlib import Path
 
-from client_cam_creatures import MapCreature, VisibleCreatureTracker, should_track_named
+from cam_player_guard import is_guard_threat
+from client_cam_creatures import (
+    CREATURE_KIND_BYTE,
+    MapCreature,
+    OP_CREATURE_ADD,
+    OP_CREATURE_TURN,
+    PLAYER_KIND_BYTE,
+    VisibleCreatureTracker,
+    parse_creature_appear,
+)
 from client_cam_hp import CamStatsWatcher, cam_watch_directories
-from inject_queue import enqueue_attack, inject_pending_path, inject_queue_path, read_last_command
+from inject_combat import CombatPhase, InjectCombatController
+from inject_queue import inject_pending_path, inject_queue_path, read_last_command
+from inject_targets import on_screen_targets, pick_nearest_inject_target, resolve_battle_id
 
-DEFAULT_COOLDOWN_MS = 800
-VIEWPORT_PRUNE_TILES = 24
-
-
-def _nearby(tracker: VisibleCreatureTracker) -> list[MapCreature]:
-    if tracker.self_pos is None:
-        return []
-    sx, sy, sz = tracker.self_pos
-    rows: list[MapCreature] = []
-    for creature in tracker.by_name.values():
-        if creature.is_player or not should_track_named(creature):
-            continue
-        if abs(creature.z - sz) > 1:
-            continue
-        if abs(creature.x - sx) + abs(creature.y - sy) > VIEWPORT_PRUNE_TILES:
-            continue
-        rows.append(creature)
-    return rows
-
-
-def pick_nearest_with_id(tracker: VisibleCreatureTracker) -> MapCreature | None:
-    if tracker.self_pos is None:
-        return None
-    sx, sy, _ = tracker.self_pos
-    best: MapCreature | None = None
-    best_dist = 10**9
-    for creature in _nearby(tracker):
-        if creature.creature_id is None:
-            continue
-        dist = abs(creature.x - sx) + abs(creature.y - sy)
-        if dist < best_dist:
-            best_dist = dist
-            best = creature
-    return best
-
-
-def resolve_battle_id(tracker: VisibleCreatureTracker) -> int | None:
-    if tracker.battle_target_id is not None:
-        return tracker.battle_target_id
-    if tracker.battle_ids:
-        return min(tracker.battle_ids)
-    return None
+DEFAULT_COOLDOWN_MS = 400
+DEFAULT_POLL_MS = 100
 
 
 def resolve_records_dir(explicit: str | None) -> Path:
@@ -69,40 +40,139 @@ def resolve_records_dir(explicit: str | None) -> Path:
     raise SystemExit("No se encontró records/. Pasá --records C:\\...\\records")
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Auto ataque inject (.cam → inject_pending.hex)")
-    parser.add_argument("--records", help="Ruta absoluta a records/ (ej. ...\\RamoniaSpring26\\records)")
-    parser.add_argument("--cooldown-ms", type=int, default=DEFAULT_COOLDOWN_MS)
-    parser.add_argument("--once", action="store_true", help="Un solo tick y salir")
-    parser.add_argument("--diagnose", action="store_true", help="Imprimir estado y salir")
-    args = parser.parse_args()
+class InjectWorker:
+    def __init__(
+        self,
+        *,
+        records: Path,
+        cooldown_ms: int,
+        poll_ms: int,
+        include_players: bool,
+        mobs_only: bool,
+        target_list: Path | None,
+    ) -> None:
+        self.records = records
+        self.poll_ms = poll_ms
+        self.include_players = include_players and not mobs_only
+        self.combat = InjectCombatController.with_config_path(target_list)
+        self.combat.cooldown_ms = cooldown_ms
+        self.watcher = CamStatsWatcher()
+        self._pending_signals: list[tuple[MapCreature | None, int | None, bytes | None]] = []
 
-    records = resolve_records_dir(args.records)
-    os.environ["RAMONIA_RECORDS"] = str(records)
-    watcher = CamStatsWatcher()
-    last_attack_at = 0.0
-    attack_count = 0
-
-    def refresh_cam() -> tuple[VisibleCreatureTracker | None, str | None]:
-        watcher.poll()
-        log = watcher.event_log
+    def refresh_cam(self) -> tuple[VisibleCreatureTracker | None, str | None]:
+        self.watcher.poll()
+        log = self.watcher.event_log
+        cam_path = self.watcher.current_cam_path() or None
         if log is None:
-            return None, watcher.current_cam_path() or None
-        cam_path = watcher.current_cam_path() or None
+            return None, cam_path
+        self._pending_signals.extend(log.drain_guard_signals())
         return log.visible, cam_path
 
-    if args.diagnose:
-        tracker, cam_path = refresh_cam()
-        print(f"records={records}")
-        print(f"cam={cam_path or '—'} live={watcher.is_live}")
-        print(f"queue={inject_queue_path(cam_path) or records / 'inject_queue.jsonl'}")
-        print(f"pending={inject_pending_path(cam_path) or records / 'inject_pending.hex'}")
+    def _log_result(self, result) -> None:
+        creature = result.creature
+        if result.injected and creature is not None:
+            kind = "jugador" if creature.is_player else "criatura"
+            cid = resolve_creature_id_display(creature)
+            print(
+                f"[#{self.combat.attack_count}] inject {kind} {creature.name} "
+                f"cid={cid} · {result.reason}"
+            )
+        elif result.phase == CombatPhase.MAINTAIN:
+            if self.combat.attack_count == 0 or self.combat.attack_count % 20 == 0:
+                print(f"[hold] {result.reason}")
+        else:
+            print(f"[skip] {result.reason}")
+
+    def _parse_signal_creature(
+        self,
+        creature: MapCreature | None,
+        opcode: int | None,
+        payload: bytes | None,
+    ) -> MapCreature | None:
+        if creature is not None and is_guard_threat(creature):
+            return creature
+        if opcode is None or payload is None or opcode not in (OP_CREATURE_ADD, OP_CREATURE_TURN):
+            return None
+        parsed = parse_creature_appear(payload)
+        if parsed is None and len(payload) >= 8:
+            kind_byte = payload[7]
+            if kind_byte in (PLAYER_KIND_BYTE, CREATURE_KIND_BYTE):
+                x = int.from_bytes(payload[1:3], "little")
+                y = int.from_bytes(payload[3:5], "little")
+                z = payload[5]
+                parsed = MapCreature(
+                    name=f"entidad@({x},{y},z{z})",
+                    x=x,
+                    y=y,
+                    z=z,
+                    stack=payload[6],
+                    is_player=kind_byte == PLAYER_KIND_BYTE,
+                )
+        return parsed if parsed is not None and is_guard_threat(parsed) else None
+
+    def tick(self) -> bool:
+        tracker, cam_path = self.refresh_cam()
+        if tracker is None:
+            print("[skip] sin .cam")
+            return False
+
+        cam_file = cam_path or str(self.records / "worker.cam")
+
+        for creature, opcode, payload in self._pending_signals:
+            parsed = self._parse_signal_creature(creature, opcode, payload)
+            if parsed is None:
+                continue
+            result = self.combat.try_engage_creature(
+                parsed,
+                tracker,
+                cam_file,
+                reason="aparición .cam",
+                include_players=self.include_players,
+            )
+            if result.injected:
+                self._log_result(result)
+                self._pending_signals.clear()
+                return True
+        self._pending_signals.clear()
+
+        result = self.combat.tick(
+            tracker,
+            cam_file,
+            include_players=self.include_players,
+        )
+        self._log_result(result)
+        return result.injected
+
+    def diagnose(self) -> int:
+        tracker, cam_path = self.refresh_cam()
+        print(f"records={self.records}")
+        print(f"cam={cam_path or '—'} live={self.watcher.is_live}")
+        print(f"queue={inject_queue_path(cam_path) or self.records / 'inject_queue.jsonl'}")
+        print(f"pending={inject_pending_path(cam_path) or self.records / 'inject_pending.hex'}")
+        print(f"include_players={self.include_players} poll={self.poll_ms}ms")
+        print(f"combate={self.combat.status_line(tracker)}")
         if tracker is None:
             print("tracker=—")
             return 1
-        creature = pick_nearest_with_id(tracker)
+        visible = on_screen_targets(tracker, include_players=self.include_players)
+        creature = pick_nearest_inject_target(
+            tracker,
+            include_players=self.include_players,
+            require_creature_id=True,
+        )
         print(f"self_pos={tracker.self_pos} battle_ids={sorted(tracker.battle_ids)}")
-        print(f"criaturas_cercanas={len(_nearby(tracker))}")
+        if tracker.battle_target_id is not None:
+            print(f"battle_target=0x{tracker.battle_target_id:08x}")
+        else:
+            print("battle_target=—")
+        print(f"en_pantalla={len(visible)}")
+        for row in visible[:6]:
+            cid = f"0x{row.creature_id:08x}" if row.creature_id else "—"
+            kind = "jugador" if row.is_player else "criatura"
+            rule = self.combat.config.for_creature(row.name)
+            print(
+                f"  · {kind} {row.name} danger={rule.danger} cid={cid} @ {row.pos_label()}"
+            )
         if creature:
             bid = resolve_battle_id(tracker)
             print(
@@ -116,44 +186,55 @@ def main() -> int:
             print(f"ultimo_comando cid=0x{last.creature_id:08x} → {last.name}")
         return 0
 
-    print(f"Worker inject ON records={records} cooldown={args.cooldown_ms}ms")
+
+def resolve_creature_id_display(creature: MapCreature) -> str:
+    if creature.creature_id is None:
+        return "—"
+    return f"0x{creature.creature_id:08x}"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Auto ataque inject con loop de combate (estilo oldbot)",
+    )
+    parser.add_argument("--records", help="Ruta absoluta a records/")
+    parser.add_argument("--target-list", help="JSON de prioridades (default macro/target_list.json)")
+    parser.add_argument("--cooldown-ms", type=int, default=DEFAULT_COOLDOWN_MS)
+    parser.add_argument("--poll-ms", type=int, default=DEFAULT_POLL_MS)
+    parser.add_argument("--once", action="store_true", help="Un solo tick y salir")
+    parser.add_argument("--diagnose", action="store_true", help="Imprimir estado y salir")
+    parser.add_argument("--mobs-only", action="store_true", help="Solo monstruos")
+    parser.add_argument("--include-players", action="store_true", default=True)
+    args = parser.parse_args()
+
+    records = resolve_records_dir(args.records)
+    os.environ["RAMONIA_RECORDS"] = str(records)
+    target_list = Path(args.target_list).expanduser() if args.target_list else None
+    worker = InjectWorker(
+        records=records,
+        cooldown_ms=args.cooldown_ms,
+        poll_ms=args.poll_ms,
+        include_players=args.include_players,
+        mobs_only=args.mobs_only,
+        target_list=target_list,
+    )
+
+    if args.diagnose:
+        return worker.diagnose()
+
+    scope = "jugadores+criaturas" if worker.include_players else "solo criaturas"
+    print(
+        f"Worker combate ON records={records} scope={scope} "
+        f"poll={args.poll_ms}ms cooldown={args.cooldown_ms}ms"
+    )
+    print("Loop: descubrir → enganchar → mantener (battle target) → soltar")
     print("Asegurate de tener Frida enganchado (tools\\run_inject_hook.ps1)")
 
     while True:
-        tracker, cam_path = refresh_cam()
-        if tracker is None:
-            print("[skip] sin .cam")
-        else:
-            creature = pick_nearest_with_id(tracker)
-            if creature is None or creature.creature_id is None:
-                print("[skip] sin creature_id")
-            else:
-                now = time.monotonic()
-                if (now - last_attack_at) * 1000 >= args.cooldown_ms:
-                    battle_id = resolve_battle_id(tracker)
-                    path = enqueue_attack(
-                        cam_path=cam_path or str(records / "worker.cam"),
-                        creature_id=creature.creature_id,
-                        battle_id=battle_id,
-                        name=creature.name,
-                        x=creature.x,
-                        y=creature.y,
-                        z=creature.z,
-                    )
-                    if path is not None:
-                        attack_count += 1
-                        last_attack_at = now
-                        bid = f"0x{battle_id:08x}" if battle_id else "—"
-                        print(
-                            f"[#{attack_count}] inject {creature.name} "
-                            f"cid=0x{creature.creature_id:08x} bid={bid}"
-                        )
-                    else:
-                        print("[skip] no pude escribir cola")
-
+        worker.tick()
         if args.once:
             break
-        time.sleep(max(0.05, args.cooldown_ms / 1000.0))
+        time.sleep(max(0.02, args.poll_ms / 1000.0))
 
     return 0
 

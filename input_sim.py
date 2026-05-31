@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import threading
 import time
 from typing import Callable
@@ -77,23 +78,47 @@ def _event_source():
     return Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStateCombinedSessionState)
 
 
-def post_key_event(kind: str, key_code: int, flags: int = 0) -> None:
+def _post_event(event, *, pid: int | None = None) -> None:
+    if pid is not None and int(pid) > 0:
+        target_pid = int(pid)
+        try:
+            Quartz.CGEventSetIntegerValueField(
+                event,
+                Quartz.kCGEventTargetUnixProcessID,
+                target_pid,
+            )
+        except Exception:
+            pass
+        try:
+            Quartz.CGEventSetIntegerValueField(
+                event,
+                Quartz.kCGEventSourceUnixProcessID,
+                int(os.getpid()),
+            )
+        except Exception:
+            pass
+        Quartz.CGEventPostToPid(target_pid, event)
+        return
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
+
+
+def post_key_event(kind: str, key_code: int, flags: int = 0, pid: int | None = None) -> None:
     source = _event_source()
     key_down = kind == "key_down"
     event = Quartz.CGEventCreateKeyboardEvent(source, int(key_code), key_down)
     if flags:
         Quartz.CGEventSetFlags(event, int(flags))
-    Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
+    _post_event(event, pid=pid)
 
 
-def _tap_key(key_code: int, hold_delay: float = 0.03) -> None:
-    post_key_event("key_down", key_code, 0)
+def _tap_key(key_code: int, hold_delay: float = 0.03, pid: int | None = None) -> None:
+    post_key_event("key_down", key_code, 0, pid=pid)
     time.sleep(hold_delay)
-    post_key_event("key_up", key_code, 0)
+    post_key_event("key_up", key_code, 0, pid=pid)
 
 
-def press_key(key_code: int) -> None:
-    _tap_key(key_code, hold_delay=0.03)
+def press_key(key_code: int, pid: int | None = None) -> None:
+    _tap_key(key_code, hold_delay=0.03, pid=pid)
 
 
 # Flechas (movimiento en cliente Tibia/OT). macOS virtual key codes.
@@ -105,30 +130,56 @@ ARROW_KEY_CODES: dict[str, int] = {
 }
 
 
-def press_arrow(direction: str) -> None:
+def press_arrow(direction: str, pid: int | None = None) -> None:
     code = ARROW_KEY_CODES.get(direction.strip().lower())
     if code is None:
         raise ValueError(f"Dirección desconocida: {direction!r}")
-    press_key(code)
+    press_key(code, pid=pid)
 
 
 # Logout tipico en cliente Tibia/OT: Ctrl+L (vuelve a lista de personajes).
 LOGOUT_KEY_CODE = 37
 LOGOUT_MODIFIER = Quartz.kCGEventFlagMaskControl
+CONTROL_KEY_CODE = 59  # Left Control (macOS virtual key code)
 
 
-def logout_from_game() -> None:
-    post_key_event("key_down", LOGOUT_KEY_CODE, LOGOUT_MODIFIER)
+def post_key_chord(
+    modifier_key_code: int,
+    key_code: int,
+    *,
+    modifier_flag: int,
+    pid: int | None = None,
+) -> None:
+    """Acorde completo: modifier down → key down/up → modifier up."""
+    post_key_event("key_down", modifier_key_code, 0, pid=pid)
+    time.sleep(0.025)
+    post_key_event("key_down", key_code, modifier_flag, pid=pid)
     time.sleep(0.05)
-    post_key_event("key_up", LOGOUT_KEY_CODE, 0)
+    post_key_event("key_up", key_code, modifier_flag, pid=pid)
+    time.sleep(0.025)
+    post_key_event("key_up", modifier_key_code, 0, pid=pid)
 
 
-def type_text(text: str) -> None:
+def logout_from_game(pid: int | None = None) -> None:
+    post_key_chord(
+        CONTROL_KEY_CODE,
+        LOGOUT_KEY_CODE,
+        modifier_flag=LOGOUT_MODIFIER,
+        pid=pid,
+    )
+
+
+def logout_from_game_global() -> None:
+    """Ctrl+L al proceso con foco de teclado (requiere ventana del juego activa)."""
+    logout_from_game(pid=None)
+
+
+def type_text(text: str, pid: int | None = None) -> None:
     source = _event_source()
     for char in text:
         key_code = ASCII_KEY_CODES.get(char.lower())
         if key_code is not None:
-            _tap_key(key_code, hold_delay=0.006)
+            _tap_key(key_code, hold_delay=0.006, pid=pid)
             time.sleep(0.004)
             continue
 
@@ -136,18 +187,18 @@ def type_text(text: str) -> None:
         key_up = Quartz.CGEventCreateKeyboardEvent(source, 0, False)
         Quartz.CGEventKeyboardSetUnicodeString(key_down, 1, char)
         Quartz.CGEventKeyboardSetUnicodeString(key_up, 1, char)
-        Quartz.CGEventPost(Quartz.kCGHIDEventTap, key_down)
-        Quartz.CGEventPost(Quartz.kCGHIDEventTap, key_up)
+        _post_event(key_down, pid=pid)
+        _post_event(key_up, pid=pid)
         time.sleep(0.006)
 
 
-def cast_spell(text: str) -> None:
+def cast_spell(text: str, pid: int | None = None) -> None:
     spell = text.strip()
     if not spell:
         return
-    type_text(spell)
+    type_text(spell, pid=pid)
     time.sleep(0.01)
-    press_key(36)
+    press_key(36, pid=pid)
 
 
 def click_at(x: float, y: float, double: bool = False) -> None:
@@ -172,6 +223,26 @@ def click_at(x: float, y: float, double: bool = False) -> None:
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
         if click_num < clicks:
             time.sleep(0.05)
+
+
+def right_click_at(x: float, y: float) -> None:
+    point = Quartz.CGPointMake(x, y)
+    source = _event_source()
+
+    move = Quartz.CGEventCreateMouseEvent(source, Quartz.kCGEventMouseMoved, point, Quartz.kCGMouseButtonRight)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, move)
+    time.sleep(0.02)
+
+    down = Quartz.CGEventCreateMouseEvent(
+        source, Quartz.kCGEventRightMouseDown, point, Quartz.kCGMouseButtonRight
+    )
+    up = Quartz.CGEventCreateMouseEvent(
+        source, Quartz.kCGEventRightMouseUp, point, Quartz.kCGMouseButtonRight
+    )
+    Quartz.CGEventSetIntegerValueField(down, Quartz.kCGMouseEventClickState, 1)
+    Quartz.CGEventSetIntegerValueField(up, Quartz.kCGMouseEventClickState, 1)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
 
 
 def post_mouse_event(kind: str, x: float, y: float, click_state: int = 1) -> None:

@@ -7,6 +7,8 @@ Referencia del protocolo `.cam`, parseo en el macro y comportamiento de cada mó
 | Documento | Contenido |
 |-----------|-----------|
 | [CAM_IDENTIFICAR.md](CAM_IDENTIFICAR.md) | **Guía para identificar** opcodes, logs, debug y decodificar líneas |
+| [AIM_STANDALONE_DEBUG.md](AIM_STANDALONE_DEBUG.md) | Debug paso a paso de la ventana separada Ramonia AIM.app |
+| [AIM_IDENTIFICAR_RUNA_PROPUESTAS.md](AIM_IDENTIFICAR_RUNA_PROPUESTAS.md) | Opciones para ubicar la runa en pantalla y elegir una estrategia estable |
 | [CAM_PROTOCOLO_ESTADO.md](CAM_PROTOCOLO_ESTADO.md) | **Qué funciona vs qué está pendiente** (HP/mana OK, posición/jugadores parcial) |
 | [CAM_PROTOCOLO_GENERAL.md](CAM_PROTOCOLO_GENERAL.md) | Formato `.cam`, opcodes, stats HP/mana, movimiento, CAM vs captura de pantalla |
 | [jugadores.md](jugadores.md) | Identificación de players: patrones de bytes, parser, filtros de visibilidad |

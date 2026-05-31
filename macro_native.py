@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import platform
+import subprocess
 import sys
 import threading
 import time
@@ -66,6 +67,20 @@ from cam_walk import (
     STUDY_WALK_3R3L,
     run_walk_sequence,
 )
+from cam_player_guard import (
+    evaluate_cam_creature_lines,
+    evaluate_guard_packet,
+    evaluate_player_appearance,
+    evaluate_player_guard,
+)
+from cam_auto_heal import (
+    DEFAULT_HEAL_DELAY_MS,
+    DEFAULT_MIN_HP_PERCENT,
+    HEAL_SPELL_OPTIONS,
+    SPELL_EXURA,
+    evaluate_auto_heal,
+    normalize_heal_spell,
+)
 from client_cam_hp import CamHpWatcher
 from macro_config import (
     ATTACK_MODE_AUTO,
@@ -73,16 +88,21 @@ from macro_config import (
     ATTACK_MODE_HOTKEY,
     ATTACK_MODE_INJECT,
     ATTACK_MODE_MAP_TILE,
+    ATTACK_MODE_RUNE,
     ATTACK_MODE_OPTIONS,
     ATTACK_MODES,
     AutoAttackSettings,
     HpReading,
     TargetWindow,
     load_auto_attack_settings,
+    load_auto_heal_settings,
+    load_player_guard_settings,
     load_target_window,
     list_target_windows,
     refresh_target_window_geometry,
     save_auto_attack_settings,
+    save_auto_heal_settings,
+    save_player_guard_settings,
     save_target_window,
 )
 from input_sim import (
@@ -92,6 +112,7 @@ from input_sim import (
     accessibility_granted,
     cast_spell,
     logout_from_game,
+    logout_from_game_global,
     mouse_kind_to_button,
     open_accessibility_settings,
     open_screen_capture_settings,
@@ -105,8 +126,8 @@ RECORDER_SHOW_WINDOW_KEY = 101  # F9
 RECORDER_STOP_LOOP_KEY = 53  # Escape (kVK_Escape)
 RECORDER_SKIP_KEY_CODES = {RECORDER_STOP_LOOP_KEY, RECORDER_SHOW_WINDOW_KEY}
 
-WIN_W, WIN_H = 560, 900
-WIN_MIN_W, WIN_MIN_H = 480, 680
+WIN_W, WIN_H = 620, 900
+WIN_MIN_W, WIN_MIN_H = 540, 680
 LAYOUT_BASE_H = 998
 STATS_CAM_H = 126
 CAM_LOG_H = 190
@@ -124,31 +145,46 @@ DEBUG_WIN_W = 540
 DEBUG_WIN_H = 520
 GENERAL_LOG_WIN_W = 760
 GENERAL_LOG_WIN_H = 620
+AIM_APP_NAME = "Ramonia AIM"
+AIM_APP_BUNDLE = f"{AIM_APP_NAME}.app"
+AIM_SCRIPT_NAME = "aim_standalone.py"
 # Ventana "Jugadores y posición": poll del .cam cada PLAYERS_LIVE_INTERVAL s (force=True).
 # El resto de la app usa CAM_STATS_POLL_INTERVAL (1 s) salvo que Jugadores esté abierta.
 # Ver macro/docs/CAM_PROTOCOLO_JUGADORES.md § "Actualización en vivo".
 PLAYERS_LIVE_INTERVAL = 0.25
 CAM_STATS_POLL_INTERVAL = 1.0
+# Con logout-jugador activo, poll igual de rápido que ventana Jugadores.
+PLAYER_GUARD_POLL_INTERVAL = PLAYERS_LIVE_INTERVAL
 MARGIN = 20
 INNER = WIN_W - 2 * MARGIN
 GAP = 10
-MODE_TAB_LABELS = ["Mana", "Teclas", "Grabar"]
+MODE_TAB_LABELS = ["Mana", "Curación", "Runa", "Teclas", "Grabar"]
 MODE_MANA = "mana"
+MODE_HEALING = "healing"
+MODE_RUNE = "rune"
 MODE_RECORDER = "recorder"
 MODE_HOTKEYS = "hotkeys"
 MODE_OPTIONS = [
     ("Mana con utevo lux", MODE_MANA),
-    ("Hotkeys", MODE_HOTKEYS),
-    ("Recorder mouse", MODE_RECORDER),
+    ("Curación (.cam)", MODE_HEALING),
+    ("Runa (.cam)", MODE_RUNE),
+    ("Teclas rápidas", MODE_HOTKEYS),
+    ("Grabador de mouse", MODE_RECORDER),
 ]
 MODE_HINTS = {
-    MODE_MANA: "Lanza el conjuro cuando el mana (.cam) supere el mínimo configurado.",
-    MODE_HOTKEYS: "Pulsa F1–F12 o los botones de abajo para enviar teclas al juego.",
-    MODE_RECORDER: "Graba clics y teclas; Reproducir repite en bucle. Escape detiene.",
+    MODE_MANA: "Lanza el conjuro cuando el mana del .cam supera el mínimo configurado. Requiere una Ventana del juego fijada y no usa foco actual.",
+    MODE_HEALING: "Se cura sola cuando el HP del .cam baja del umbral. Requiere una Ventana del juego fijada para no escribir fuera del juego.",
+    MODE_RUNE: "Hace adori blank al llegar a 60 de mana y luego lanza tu spell cuando alcanza la mana requerida. Requiere una Ventana del juego fijada y no usa foco actual.",
+    MODE_HOTKEYS: "Usa los botones F1-F12 para enviar teclas al juego sin iniciar el macro. Requiere una Ventana del juego fijada.",
+    MODE_RECORDER: "Graba clics y teclas y luego repítelos en bucle. Escape detiene el replay.",
 }
 DEFAULT_MANA_TEXT = "utevo lux"
 DEFAULT_MANA_THRESHOLD = 20
 DEFAULT_MANA_INTERVAL_MS = 3000
+RUNE_BLANK_SPELL = "adori blank"
+RUNE_BLANK_MANA = 60
+DEFAULT_RUNE_TEXT = ""
+DEFAULT_RUNE_MANA = 120
 MIN_AUTO_ATTACK_COOLDOWN_MS = 400
 
 
@@ -235,6 +271,11 @@ class AppController(NSObject):
         self.mode = MODE_MANA
         self.mana_text = DEFAULT_MANA_TEXT
         self.min_mana = DEFAULT_MANA_THRESHOLD
+        self.rune_text = DEFAULT_RUNE_TEXT
+        self.rune_mana = DEFAULT_RUNE_MANA
+        self.rune_waiting_spell = False
+        self.rune_blank_count = 0
+        self.rune_spell_count = 0
         self.timer = None
         self.last_hp_reading = HpReading()
         self.last_hp_cam_at = 0.0
@@ -243,17 +284,33 @@ class AppController(NSObject):
         self.cam_is_live = False
         self.cam_stale_seconds = 0.0
         self.cam_hp_watcher = CamHpWatcher()
+        self.cam_hp_watcher.set_on_guard_signal(self._on_cam_guard_signal)
         self.cam_study = CamStudyRecorder()
         self.cam_stats_lock = threading.Lock()
         self.target_window = load_target_window()
         self.target_windows: list[TargetWindow] = []
         self.auto_attack_settings = load_auto_attack_settings()
-        self.auto_attack_enabled = self.auto_attack_settings.enabled
+        self.auto_attack_settings.enabled = False
+        self.auto_attack_enabled = False
         self.auto_attack_timer = None
         self.auto_attack_lock = threading.Lock()
         self.auto_attack_count = 0
         self.last_auto_attack_at = 0.0
         self.auto_attack_button = None
+        self.player_guard_settings = load_player_guard_settings()
+        self.player_guard_button = None
+        self.player_guard_lock = threading.Lock()
+        self.last_player_guard_logout_at = 0.0
+        self.player_guard_baseline_keys: set[str] = set()
+        self.auto_heal_settings = load_auto_heal_settings()
+        self.auto_heal_button = None
+        self.heal_spell_popup = None
+        self.heal_min_hp_label = None
+        self.heal_min_hp_field = None
+        self.heal_delay_label = None
+        self.heal_cast_lock = threading.Lock()
+        self.last_auto_heal_at = 0.0
+        self.auto_heal_count = 0
         self.calibrate_battle_button = None
         self.calibrate_map_button = None
         self.attack_mode_popup = None
@@ -297,8 +354,11 @@ class AppController(NSObject):
         self.cam_study_play_button = None
         self.cam_study_stop_button = None
         self.cam_walk_button = None
+        self.cam_step_left_button = None
+        self.cam_step_right_button = None
         self.cam_walk_holding = False
         self.cam_walk_in_progress = False
+        self.cam_step_in_progress = False
         self.cam_walk_thread: threading.Thread | None = None
         self.cam_walk_token = 0
         self.cam_walk_loops = 0
@@ -317,6 +377,7 @@ class AppController(NSObject):
         self.battle_card = None
         self.hotkeys_card = None
         self.hotkey_buttons: list = []
+        self.hotkey_logout_button = None
         self.log_card = None
         self.debug_scroll = None
         self.debug_window = None
@@ -328,6 +389,7 @@ class AppController(NSObject):
         self.mode_hint_label = None
         self.perm_acc_badge = None
         self.open_debug_button = None
+        self.open_aim_button = None
         self.open_general_log_button = None
         self.footer_acc_button = None
         self.target_card = None
@@ -388,9 +450,121 @@ class AppController(NSObject):
         mode = self.current_mode()
         if mode == MODE_MANA:
             return "Mana con utevo lux"
+        if mode == MODE_HEALING:
+            return "Curación automática"
+        if mode == MODE_RUNE:
+            return "Runa automática"
         if mode == MODE_HOTKEYS:
-            return "Hotkeys"
-        return "Recorder mouse"
+            return "Teclas rápidas"
+        return "Grabador de mouse"
+
+    def current_rune_text(self) -> str:
+        if self.spell_field is None:
+            return self.rune_text
+        text = self.spell_field.stringValue().strip()
+        return text
+
+    def read_rune_mana(self) -> int:
+        if self.min_mana_field is None:
+            return self.rune_mana
+        raw = self.min_mana_field.stringValue().strip()
+        return max(int(raw), 1) if raw.isdigit() else self.rune_mana
+
+    @objc.python_method
+    def _sync_mana_settings_from_ui(self) -> None:
+        self.mana_text = self.current_mana_text()
+        self.min_mana = self.read_min_mana()
+
+    @objc.python_method
+    def _apply_mana_settings_to_ui(self) -> None:
+        if self.spell_field is not None:
+            self.spell_field.setStringValue_(self.mana_text)
+        if self.min_mana_field is not None:
+            self.min_mana_field.setStringValue_(str(self.min_mana))
+        if self.interval_field is not None:
+            self.interval_field.setStringValue_(str(max(self.interval_ms, DEFAULT_MANA_INTERVAL_MS)))
+
+    @objc.python_method
+    def _sync_rune_settings_from_ui(self) -> None:
+        self.rune_text = self.current_rune_text()
+        self.rune_mana = self.read_rune_mana()
+
+    @objc.python_method
+    def _apply_rune_settings_to_ui(self) -> None:
+        if self.spell_field is not None:
+            self.spell_field.setStringValue_(self.rune_text)
+        if self.min_mana_field is not None:
+            self.min_mana_field.setStringValue_(str(self.rune_mana))
+
+    @objc.python_method
+    def _rune_summary(self) -> str:
+        target = self.current_rune_text() or "—"
+        state = "esperando spell" if self.rune_waiting_spell else "esperando adori blank"
+        return (
+            f"Runa · {RUNE_BLANK_SPELL} @ {RUNE_BLANK_MANA} mana → "
+            f"{target} @ {self.read_rune_mana()} mana · {state}"
+        )
+
+    @objc.python_method
+    def _healing_summary(self) -> str:
+        stats = self.cam_hp_watcher.stats
+        spell = self.read_heal_spell()
+        min_hp = self.read_heal_min_hp_percent()
+        delay = self.read_heal_delay_ms()
+        state = "ON" if self.auto_heal_settings.enabled else "OFF"
+        return (
+            f"Auto curación {state} · {spell} · HP < {min_hp}% · delay {delay} ms · "
+            f"{stats.hp_label()}"
+        )
+
+    def read_heal_spell(self) -> str:
+        if self.heal_spell_popup is None:
+            return normalize_heal_spell(self.auto_heal_settings.spell)
+        idx = self.heal_spell_popup.indexOfSelectedItem()
+        if 0 <= idx < len(HEAL_SPELL_OPTIONS):
+            return HEAL_SPELL_OPTIONS[idx][1]
+        return SPELL_EXURA
+
+    def read_heal_min_hp_percent(self) -> int:
+        if self.heal_min_hp_field is None:
+            return self.auto_heal_settings.min_hp_percent
+        raw = self.heal_min_hp_field.stringValue().strip()
+        if raw.isdigit():
+            return max(1, min(int(raw), 100))
+        return self.auto_heal_settings.min_hp_percent
+
+    def read_heal_delay_ms(self) -> int:
+        raw = self.interval_field.stringValue().strip() if self.interval_field is not None else ""
+        if raw.isdigit():
+            return max(int(raw), 200)
+        return max(self.auto_heal_settings.delay_ms, 200)
+
+    @objc.python_method
+    def _sync_auto_heal_settings_from_ui(self) -> None:
+        self.auto_heal_settings = type(self.auto_heal_settings)(
+            enabled=self.auto_heal_settings.enabled,
+            spell=self.read_heal_spell(),
+            min_hp_percent=self.read_heal_min_hp_percent(),
+            delay_ms=self.read_heal_delay_ms(),
+        )
+        save_auto_heal_settings(self.auto_heal_settings)
+
+    @objc.python_method
+    def _apply_auto_heal_settings_to_ui(self) -> None:
+        settings = self.auto_heal_settings
+        if self.auto_heal_button is not None:
+            self.auto_heal_button.setState_(1 if settings.enabled else 0)
+        if self.heal_spell_popup is not None:
+            spell = normalize_heal_spell(settings.spell)
+            idx = next(
+                (i for i, (_, value) in enumerate(HEAL_SPELL_OPTIONS) if value == spell),
+                0,
+            )
+            self.heal_spell_popup.selectItemAtIndex_(idx)
+        if self.heal_min_hp_field is not None:
+            self.heal_min_hp_field.setStringValue_(str(settings.min_hp_percent))
+        if self.interval_field is not None and self.current_mode() == MODE_HEALING:
+            self.interval_field.setStringValue_(str(settings.delay_ms))
 
     def current_mana_text(self) -> str:
         if self.spell_field is None:
@@ -452,9 +626,21 @@ class AppController(NSObject):
 
     @objc.python_method
     def _cam_poll_interval(self) -> float:
-        """Intervalo de poll del .cam: corto con ventana Jugadores abierta."""
+        """Intervalo de poll del .cam: corto con ventana Jugadores o logout-jugador."""
         if self._players_window_visible():
             return PLAYERS_LIVE_INTERVAL
+        if self.player_guard_settings.enabled or self.auto_heal_settings.enabled:
+            return PLAYER_GUARD_POLL_INTERVAL
+        return CAM_STATS_POLL_INTERVAL
+
+    @objc.python_method
+    def _cam_stats_timer_interval(self) -> float:
+        if (
+            self._players_window_visible()
+            or self.player_guard_settings.enabled
+            or self.auto_heal_settings.enabled
+        ):
+            return PLAYER_GUARD_POLL_INTERVAL
         return CAM_STATS_POLL_INTERVAL
 
     def _refresh_cam_stats(self, force: bool = False) -> None:
@@ -932,6 +1118,77 @@ class AppController(NSObject):
         debug_log.log(f"cam walk hold release loops={self.cam_walk_loops}")
         self.update_ui()
 
+    def stepWalkLeft_(self, _sender) -> None:
+        self._begin_single_walk_step("left")
+
+    def stepWalkRight_(self, _sender) -> None:
+        self._begin_single_walk_step("right")
+
+    @objc.python_method
+    def _begin_single_walk_step(self, direction: str) -> None:
+        if self.cam_step_in_progress or self.cam_walk_holding or self.cam_walk_in_progress:
+            return
+        if not self._cam_walk_precheck():
+            return
+        if not self.target_window.is_valid():
+            self._show_alert("Sin ventana", "Selecciona la ventana del juego.")
+            return
+        label = "←" if direction == "left" else "→"
+        self.cam_step_in_progress = True
+        self.last_event = f"Paso {label}"
+        self.last_tick_reason = f"Flecha {direction}…"
+        debug_log.log(f"cam walk single start {direction}")
+        self.refresh_log()
+        threading.Thread(
+            target=self._run_single_walk_step,
+            args=(direction,),
+            daemon=True,
+        ).start()
+
+    @objc.python_method
+    def _run_single_walk_step(self, direction: str) -> None:
+        label = "←" if direction == "left" else "→"
+        try:
+            self._focus_game_for_walk()
+            time.sleep(0.12)
+
+            def get_position() -> tuple[int, int, int] | None:
+                with self.cam_stats_lock:
+                    log = self.cam_hp_watcher.event_log
+                    if log is None:
+                        return None
+                    return log.visible.self_pos
+
+            def refresh_cam() -> None:
+                with self.cam_stats_lock:
+                    self.cam_hp_watcher.poll()
+
+            result = run_walk_sequence(
+                (direction,),
+                press_step=self._press_walk_arrow,
+                get_position=get_position,
+                refresh_cam=refresh_cam,
+                step_timeout_s=2.0,
+                fallback_step_s=0.35,
+                gap_after_step_s=0.02,
+                poll_s=HOLD_POLL_S,
+                min_step_s=HOLD_MIN_STEP_S,
+            )
+            if result.ok:
+                self.last_event = f"Paso {label} OK"
+                self.last_tick_reason = result.message
+            else:
+                self.last_event = f"Paso {label}: {result.message}"
+                self.last_tick_reason = result.message
+            debug_log.log(f"cam walk single {direction}: {result.message}")
+        except Exception as exc:
+            self.last_error = f"{exc.__class__.__name__}: {exc}"
+            self.last_event = f"Error paso {label}"
+            debug_log.log_exception("ERROR cam walk single", exc)
+        finally:
+            self.cam_step_in_progress = False
+            self.performSelectorOnMainThread_withObject_waitUntilDone_("refreshUi:", None, False)
+
     @objc.python_method
     def _setup_cam_walk_monitors(self) -> None:
         self._teardown_cam_walk_monitors()
@@ -1114,7 +1371,7 @@ class AppController(NSObject):
         self._stop_cam_stats_timer()
         self._refresh_cam_stats(force=True)
         self.cam_stats_timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
-            CAM_STATS_POLL_INTERVAL,
+            self._cam_stats_timer_interval(),
             self,
             "camStatsTick:",
             None,
@@ -1330,6 +1587,50 @@ class AppController(NSObject):
     def showDebugWindow_(self, _sender) -> None:
         self._show_debug_window()
 
+    @objc.python_method
+    def _show_aim_window(self) -> None:
+        repo_dir = Path(__file__).resolve().parent
+        aim_bundle = repo_dir / AIM_APP_BUNDLE
+        aim_script = repo_dir / AIM_SCRIPT_NAME
+
+        try:
+            if aim_bundle.is_dir():
+                subprocess.Popen(
+                    ["open", str(aim_bundle)],
+                    cwd=str(repo_dir),
+                    start_new_session=True,
+                )
+                launched = aim_bundle.name
+            elif aim_script.is_file():
+                subprocess.Popen(
+                    [sys.executable, str(aim_script)],
+                    cwd=str(repo_dir),
+                    start_new_session=True,
+                )
+                launched = aim_script.name
+            else:
+                raise FileNotFoundError(
+                    f"No encontré {AIM_APP_BUNDLE} ni {AIM_SCRIPT_NAME} en {repo_dir}"
+                )
+            self.last_event = "AIM externo lanzado"
+            self.last_tick_reason = launched
+            self.last_error = "—"
+            debug_log.log(f"aim externo lanzado via {launched}")
+        except Exception as exc:
+            self.last_event = "Error lanzando AIM externo"
+            self.last_tick_reason = "Usá run_aim.command o build_aim_app.sh"
+            self.last_error = f"{exc.__class__.__name__}: {exc}"
+            debug_log.log_exception("ERROR launch aim externo", exc)
+            self._show_alert(
+                "AIM no abrió",
+                "No pude lanzar AIM por separado.\n\n"
+                "Probá `./run_aim.command` o `./build_aim_app.sh` desde el repo.",
+            )
+        self.refresh_log()
+
+    def showAimWindow_(self, _sender) -> None:
+        self._show_aim_window()
+
     def _same_target_window(self, left: TargetWindow, right: TargetWindow) -> bool:
         return (
             left.pid == right.pid
@@ -1432,6 +1733,35 @@ class AppController(NSObject):
         except Exception:
             return None
 
+    @objc.python_method
+    def _background_event_pid(self) -> int | None:
+        if not self.target_window.is_valid():
+            return None
+        pid = int(self.target_window.pid)
+        app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+        if app is None:
+            return None
+        self.tracked_app = app
+        self.tracked_app_name = self.target_window.label()
+        return pid
+
+    @objc.python_method
+    def _require_background_target(self, action: str, *, show_alert: bool = False) -> int | None:
+        pid = self._background_event_pid()
+        if pid is not None:
+            return pid
+        self.last_error = "Falta Ventana del juego"
+        self.last_event = f"{action} cancelado"
+        self.last_tick_reason = "Segundo plano seguro requerido"
+        debug_log.log(f"{action} cancelado: sin ventana objetivo")
+        if show_alert:
+            self._show_alert(
+                "Falta Ventana del juego",
+                "Selecciona una ventana real del cliente en 'Ventana del juego'.\n\n"
+                "Para no escribir en otra app ni cambiar el foco, estos modos ya no usan 'Foco actual'.",
+            )
+        return None
+
     def tracked_app_owner_name(self) -> str | None:
         if self.target_window.is_valid():
             return self.target_window.owner_name or None
@@ -1471,6 +1801,11 @@ class AppController(NSObject):
         return max(int(raw), 1) if raw.isdigit() else self.min_mana
 
     def modeChanged_(self, _sender) -> None:
+        previous_mode = self.mode
+        if previous_mode == MODE_MANA:
+            self._sync_mana_settings_from_ui()
+        elif previous_mode == MODE_RUNE:
+            self._sync_rune_settings_from_ui()
         self.mode = self.current_mode()
         idx = next((i for i, (_, m) in enumerate(MODE_OPTIONS) if m == self.mode), 0)
         if self.mode_segment is not None and ns_object_alive(self.mode_segment):
@@ -1480,6 +1815,12 @@ class AppController(NSObject):
         self.last_event = f"Modo seleccionado: {self.current_mode_label()}"
         self.last_tick_reason = "Esperando inicio manual"
         debug_log.log(f"Modo cambiado: {self.current_mode_label()}")
+        if self.mode == MODE_MANA:
+            self._apply_mana_settings_to_ui()
+        elif self.mode == MODE_HEALING:
+            self._apply_auto_heal_settings_to_ui()
+        elif self.mode == MODE_RUNE:
+            self._apply_rune_settings_to_ui()
         self.refresh_log()
 
     def modeSegmentChanged_(self, _sender) -> None:
@@ -1507,6 +1848,8 @@ class AppController(NSObject):
         acc = accessibility_granted()
         mode = self.current_mode()
         is_mana = mode == MODE_MANA
+        is_healing = mode == MODE_HEALING
+        is_rune = mode == MODE_RUNE
         is_hotkeys = mode == MODE_HOTKEYS
         is_recorder = mode == MODE_RECORDER
         if is_mana:
@@ -1527,6 +1870,40 @@ class AppController(NSObject):
                 "3. Probar .cam o Refrescar .cam para ver stats",
                 "4. Iniciar si mana >= minimo",
             ]
+        elif is_healing:
+            lines = [
+                f"Modo actual: {self.current_mode_label()}",
+                f"Accesibilidad: {'OK' if acc else 'FALTA'}",
+                f"Hechizo: {self.read_heal_spell()}",
+                f"HP actual: {self.cam_hp_watcher.stats.hp_label()}",
+                f"HP minimo: {self.read_heal_min_hp_percent()}%",
+                f"Delay entre curas: {self.read_heal_delay_ms()} ms",
+                f"Auto curación: {'ON' if self.auto_heal_settings.enabled else 'OFF'}",
+                f"Curas enviadas: {self.auto_heal_count}",
+                f"App objetivo: {self.target_window_display()}",
+                "",
+                "1. Activa grabacion CAM en el cliente Ramonia",
+                "2. Elige exura o exura gran, HP minimo y delay",
+                "3. Marca Auto curación — no hace falta pulsar Iniciar",
+                "4. Refrescar .cam para verificar HP en vivo",
+            ]
+        elif is_rune:
+            lines = [
+                f"Modo actual: {self.current_mode_label()}",
+                f"Accesibilidad: {'OK' if acc else 'FALTA'}",
+                f"Spell runa: {self.current_rune_text() or '—'}",
+                f"Mana actual: {self.current_visible_mana_text()} ({self.mana_source_label()})",
+                f"Mana para blank: {RUNE_BLANK_MANA}",
+                f"Mana para spell: {self.read_rune_mana()}",
+                f"Estado ciclo: {'esperando spell' if self.rune_waiting_spell else 'esperando adori blank'}",
+                f"Blanks lanzados: {self.rune_blank_count} · Runas hechas: {self.rune_spell_count}",
+                f"App objetivo: {self.target_window_display()}",
+                "",
+                "1. Activa grabacion CAM en el cliente Ramonia",
+                "2. Escribe el spell de la runa y su mana requerida",
+                "3. Iniciar: a 60 mana lanza adori blank",
+                "4. Luego espera la mana requerida y lanza el spell de runa",
+            ]
         elif is_hotkeys:
             lines = [
                 f"Modo actual: {self.current_mode_label()}",
@@ -1536,7 +1913,8 @@ class AppController(NSObject):
                 "1. Asigna una accion a F1 en el cliente Ramonia",
                 "2. Elige Ventana juego en la lista",
                 "3. Pulsa F1 (o F2–F12) para enviar la tecla al juego",
-                "4. Escape cierra la app",
+                "4. Botón Logout = Ctrl+L (activa el juego un instante)",
+                "5. Escape cierra la app",
             ]
         elif is_recorder:
             lines = [
@@ -1548,7 +1926,7 @@ class AppController(NSObject):
                 "1. Elige Ventana juego en la lista",
                 "2. Grabar: flash naranja y REC; mouse, clics y teclas; Detener para parar",
                 "3. Reproducir repite mouse+teclas en bucle; solo Escape lo detiene (F9 ventana)",
-                "4. Hotkeys: F8 iniciar/detener, F9 mostrar ventana",
+                "4. Atajos: F8 iniciar/detener, F9 mostrar ventana",
             ]
         lines.extend(
             [
@@ -1662,6 +2040,17 @@ class AppController(NSObject):
                     f"Mana visible: {self.current_visible_mana_text()} ({self.mana_source_label()})",
                     f"Delay mana: {self.read_mana_interval()} ms",
                     f"Resumen .cam UI: {self._cam_mana_summary()}",
+                ]
+            )
+        elif mode == MODE_RUNE:
+            lines.extend(
+                [
+                    f"Spell runa: {self.current_rune_text() or '—'}",
+                    f"Mana blank: {RUNE_BLANK_MANA}",
+                    f"Mana spell: {self.read_rune_mana()}",
+                    f"Estado ciclo: {'esperando spell' if self.rune_waiting_spell else 'esperando adori blank'}",
+                    f"Blanks: {self.rune_blank_count} · Runas: {self.rune_spell_count}",
+                    f"Resumen .cam UI: {self._rune_summary()}",
                 ]
             )
         elif mode == MODE_HOTKEYS:
@@ -1917,6 +2306,323 @@ class AppController(NSObject):
 
     def camStatsTick_(self, _sender) -> None:
         self._refresh_cam_stats(force=False)
+        self._flush_player_guard_signals()
+        self._maybe_player_guard_logout()
+        self._maybe_auto_heal()
+
+    @objc.python_method
+    def _maybe_auto_heal(self) -> None:
+        if not self.auto_heal_settings.enabled:
+            return
+        if not self.heal_cast_lock.acquire(blocking=False):
+            return
+        started = False
+        try:
+            if not accessibility_granted():
+                return
+            settings = type(self.auto_heal_settings)(
+                enabled=True,
+                spell=self.read_heal_spell(),
+                min_hp_percent=self.read_heal_min_hp_percent(),
+                delay_ms=self.read_heal_delay_ms(),
+            )
+            with self.cam_stats_lock:
+                stats = self.cam_hp_watcher.stats
+            decision = evaluate_auto_heal(
+                stats,
+                settings=settings,
+                last_heal_at=self.last_auto_heal_at,
+            )
+            if not decision.trigger:
+                return
+            debug_log.log(
+                f"auto heal trigger spell={decision.spell} reason={decision.reason} "
+                f"hp={decision.hp}/{decision.hp_max}"
+            )
+            started = True
+            threading.Thread(
+                target=self._run_auto_heal,
+                args=(decision.spell, decision.reason),
+                daemon=True,
+            ).start()
+        finally:
+            if not started:
+                self.heal_cast_lock.release()
+
+    @objc.python_method
+    def _run_auto_heal(self, spell: str, reason: str) -> None:
+        try:
+            self.last_event = f"Curando: {spell}"
+            self.last_tick_reason = reason
+            pid = self._require_background_target("Auto curación")
+            if pid is None:
+                return
+            cast_spell(spell, pid=pid)
+            self.last_auto_heal_at = time.monotonic()
+            self.auto_heal_count += 1
+            self.last_event = f"Heal OK: {spell}"
+            self.last_tick_reason = f"{reason} · total {self.auto_heal_count}"
+            self.last_error = "—"
+            debug_log.log(
+                f"auto heal ok spell={spell} total={self.auto_heal_count} "
+                f"background={'si' if pid is not None else 'no'}"
+            )
+        except Exception as exc:
+            self.last_error = f"{exc.__class__.__name__}: {exc}"
+            self.last_event = f"Error heal {spell}"
+            debug_log.log_exception("ERROR auto heal", exc)
+        finally:
+            self.heal_cast_lock.release()
+            self.performSelectorOnMainThread_withObject_waitUntilDone_("refreshUi:", None, False)
+
+    def toggleAutoHeal_(self, sender) -> None:
+        enabled = bool(sender.state())
+        if enabled and not accessibility_granted():
+            sender.setState_(0)
+            open_accessibility_settings()
+            self._show_alert(
+                "Falta Accesibilidad",
+                "Activa Accesibilidad para enviar exura / exura gran al juego.",
+            )
+            return
+        if enabled and self._require_background_target("Auto curación", show_alert=True) is None:
+            sender.setState_(0)
+            self.refresh_log()
+            return
+        self._sync_auto_heal_settings_from_ui()
+        self.auto_heal_settings = type(self.auto_heal_settings)(
+            enabled=enabled,
+            spell=self.auto_heal_settings.spell,
+            min_hp_percent=self.auto_heal_settings.min_hp_percent,
+            delay_ms=self.auto_heal_settings.delay_ms,
+        )
+        save_auto_heal_settings(self.auto_heal_settings)
+        self.last_event = f"Auto curación {'ON' if enabled else 'OFF'}"
+        self.last_tick_reason = self._healing_summary()
+        debug_log.log(f"auto heal toggle enabled={enabled}")
+        self._start_cam_stats_timer()
+        self.refresh_log()
+
+    def healSettingsChanged_(self, _sender) -> None:
+        if self.current_mode() != MODE_HEALING:
+            return
+        enabled = self.auto_heal_settings.enabled
+        self._sync_auto_heal_settings_from_ui()
+        self.auto_heal_settings = type(self.auto_heal_settings)(
+            enabled=enabled,
+            spell=self.auto_heal_settings.spell,
+            min_hp_percent=self.auto_heal_settings.min_hp_percent,
+            delay_ms=self.auto_heal_settings.delay_ms,
+        )
+        save_auto_heal_settings(self.auto_heal_settings)
+        if self.auto_heal_settings.enabled:
+            self._start_cam_stats_timer()
+        self.refresh_log()
+
+    @objc.python_method
+    def _player_guard_baseline_keys(self) -> frozenset[str]:
+        return frozenset(self.player_guard_baseline_keys)
+
+    @objc.python_method
+    def _snapshot_player_guard_baseline(self) -> None:
+        tracker = self._visible_creature_tracker()
+        if tracker is None:
+            self.player_guard_baseline_keys = set()
+            return
+        self.player_guard_baseline_keys = set(tracker.by_name.keys())
+        debug_log.log(
+            f"player guard baseline: {len(self.player_guard_baseline_keys)} entidades en .cam"
+        )
+
+    @objc.python_method
+    def _flush_player_guard_signals(self) -> None:
+        if not self.player_guard_settings.enabled:
+            return
+        log = self.cam_hp_watcher.event_log
+        if log is not None:
+            for creature, opcode, payload in log.drain_guard_signals():
+                self._on_cam_guard_signal(creature, opcode, payload)
+        live_lines = self.cam_hp_watcher.last_live_lines()
+        if not live_lines:
+            return
+        if not self.player_guard_lock.acquire(blocking=False):
+            return
+        try:
+            if not accessibility_granted():
+                debug_log.log("player guard lineas: sin accesibilidad")
+                return
+            decision = evaluate_cam_creature_lines(
+                live_lines,
+                settings=self.player_guard_settings,
+                last_logout_at=self.last_player_guard_logout_at,
+            )
+            if not decision.trigger:
+                return
+            debug_log.log(f"player guard lineas: {decision.reason}")
+            self._execute_auto_logout(decision.reason)
+        finally:
+            self.player_guard_lock.release()
+
+    @objc.python_method
+    def _maybe_player_guard_logout(self) -> None:
+        if not self.player_guard_settings.enabled:
+            return
+        if not self.player_guard_lock.acquire(blocking=False):
+            return
+        try:
+            if not accessibility_granted():
+                debug_log.log("player guard poll: sin accesibilidad")
+                return
+            tracker = self._visible_creature_tracker()
+            decision = evaluate_player_guard(
+                tracker,
+                settings=self.player_guard_settings,
+                cam_live=self.cam_is_live,
+                last_logout_at=self.last_player_guard_logout_at,
+                baseline_keys=self._player_guard_baseline_keys(),
+            )
+            if not decision.trigger:
+                if decision.reason not in ("sin señales", "guard apagado"):
+                    debug_log.log(f"player guard poll: {decision.reason}")
+                return
+            debug_log.log(f"player guard poll: {decision.reason}")
+            self._execute_auto_logout(decision.reason)
+        finally:
+            self.player_guard_lock.release()
+
+    @objc.python_method
+    def _on_cam_guard_signal(self, creature=None, opcode=None, payload=None) -> None:
+        if not self.player_guard_settings.enabled:
+            return
+        if not self.player_guard_lock.acquire(blocking=False):
+            return
+        try:
+            if not accessibility_granted():
+                debug_log.log("player guard señal: sin accesibilidad")
+                return
+            if opcode is not None and payload is not None:
+                decision = evaluate_guard_packet(
+                    opcode,
+                    payload,
+                    settings=self.player_guard_settings,
+                    last_logout_at=self.last_player_guard_logout_at,
+                )
+            elif creature is not None:
+                decision = evaluate_player_appearance(
+                    creature,
+                    settings=self.player_guard_settings,
+                    last_logout_at=self.last_player_guard_logout_at,
+                )
+            else:
+                return
+            if not decision.trigger:
+                if decision.reason not in ("guard apagado", "paquete ignorado", "señal vacía"):
+                    debug_log.log(f"player guard señal: {decision.reason}")
+                return
+            debug_log.log(f"player guard señal: {decision.reason}")
+            self._execute_auto_logout(decision.reason)
+        finally:
+            self.player_guard_lock.release()
+
+    @objc.python_method
+    def _on_cam_player_appeared(self, creature) -> None:
+        self._on_cam_guard_signal(creature)
+
+    @objc.python_method
+    def _execute_auto_logout(self, reason: str) -> None:
+        if self.mouse_replaying:
+            self._finish_mouse_replay("Replay detenido — logout jugador")
+        elif self.active or self.mouse_recording:
+            self._halt_macro_activity("Detenido — logout jugador")
+        self._set_auto_attack_enabled(False)
+        self.last_player_guard_logout_at = time.monotonic()
+        self.last_event = f"Logout auto: {reason}"
+        self.last_tick_reason = "Ctrl+L por jugador en .cam"
+        debug_log.log(f"player guard logout: {reason}")
+        threading.Thread(target=self._run_auto_logout, args=(reason,), daemon=True).start()
+
+    @objc.python_method
+    def _send_game_input_with_focus(self, send_fn, *, action: str) -> bool:
+        """Activa el juego un instante, envía tecla global y devuelve foco al macro."""
+        if not accessibility_granted():
+            self.last_error = "Falta Accesibilidad"
+            debug_log.log(f"{action}: sin accesibilidad")
+            return False
+        if not self.target_window.is_valid():
+            self.last_error = "Falta Ventana del juego"
+            self.last_event = f"{action} cancelado"
+            debug_log.log(f"{action} cancelado: sin ventana objetivo")
+            return False
+        already_front = self.target_window.is_frontmost()
+        if not already_front:
+            if not self._focus_game_without_minimize():
+                self.last_error = f"No se pudo activar {self.target_window.label()}"
+                debug_log.log(f"{action}: foco fallido")
+                return False
+            time.sleep(0.18)
+            if not self.target_window.is_frontmost():
+                self.last_error = f"Juego sin foco ({self.target_window.label()})"
+                debug_log.log(f"{action}: juego no quedó al frente")
+                return False
+        send_fn()
+        time.sleep(0.05)
+        if not already_front:
+            self.requestReturnFocus()
+        return True
+
+    @objc.python_method
+    def _run_auto_logout(self, reason: str) -> None:
+        try:
+            ok = self._send_game_input_with_focus(
+                logout_from_game_global,
+                action="Auto logout",
+            )
+            if ok:
+                self.last_event = "Logout enviado (jugador cerca)"
+                self.last_tick_reason = reason
+                debug_log.log("player guard Ctrl+L enviado con pulso de foco")
+            else:
+                self.last_event = "No se pudo enviar logout auto"
+        except Exception as exc:
+            self.last_error = f"{exc.__class__.__name__}: {exc}"
+            self.last_event = "Error logout jugador"
+            debug_log.log_exception("ERROR player guard logout", exc)
+        self.performSelectorOnMainThread_withObject_waitUntilDone_("refreshLog:", None, False)
+
+    def togglePlayerGuard_(self, sender) -> None:
+        enabled = bool(sender.state())
+        if enabled and not accessibility_granted():
+            sender.setState_(0)
+            open_accessibility_settings()
+            self._show_alert(
+                "Falta Accesibilidad",
+                "Activa Accesibilidad para enviar Ctrl+L al detectar un jugador.",
+            )
+            return
+        if enabled and self._require_background_target("Auto logout", show_alert=True) is None:
+            sender.setState_(0)
+            self.refresh_log()
+            return
+        self.player_guard_settings = type(self.player_guard_settings)(
+            enabled=enabled,
+            cooldown_s=self.player_guard_settings.cooldown_s,
+            require_cam_live=False,
+        )
+        save_player_guard_settings(self.player_guard_settings)
+        self.cam_hp_watcher.set_on_guard_signal(self._on_cam_guard_signal)
+        if enabled:
+            self._refresh_cam_stats(force=True)
+            self._snapshot_player_guard_baseline()
+        else:
+            self.player_guard_baseline_keys = set()
+        self._start_cam_stats_timer()
+        self.last_event = (
+            "Auto logout jugador cerca: ON"
+            if enabled
+            else "Auto logout jugador cerca: OFF"
+        )
+        debug_log.log(self.last_event)
+        self.refresh_log()
 
     @objc.python_method
     def _read_attack_key_code(self) -> int:
@@ -1976,6 +2682,19 @@ class AppController(NSObject):
         return self.auto_attack_settings.mode
 
     @objc.python_method
+    def _attack_mode_label(self, mode: str | None = None) -> str:
+        mode = mode if mode is not None else self._read_attack_mode()
+        labels = {
+            ATTACK_MODE_AUTO: "Auto (.cam)",
+            ATTACK_MODE_INJECT: "Inyectar (.cam)",
+            ATTACK_MODE_HOTKEY: "Hotkey (.cam)",
+            ATTACK_MODE_MAP_TILE: "Mapa (.cam)",
+            ATTACK_MODE_BATTLE: "Battle (clic)",
+            ATTACK_MODE_RUNE: "Runa target (.cam)",
+        }
+        return labels.get(mode, mode)
+
+    @objc.python_method
     def _sync_attack_mode_popup(self) -> None:
         if self.attack_mode_popup is None:
             return
@@ -1989,7 +2708,7 @@ class AppController(NSObject):
     def _update_attack_mode_ui(self) -> None:
         mode = self._read_attack_mode()
         is_battle = mode == ATTACK_MODE_BATTLE
-        is_map = mode == ATTACK_MODE_MAP_TILE
+        is_map = mode in (ATTACK_MODE_MAP_TILE, ATTACK_MODE_RUNE)
         if self.calibrate_battle_button is not None:
             self.calibrate_battle_button.setHidden_(not is_battle)
         if self.calibrate_map_button is not None:
@@ -2003,13 +2722,15 @@ class AppController(NSObject):
                 self.probe_auto_attack_button.setTitle_("Probar tecla")
             elif mode == ATTACK_MODE_MAP_TILE:
                 self.probe_auto_attack_button.setTitle_("Probar mapa")
+            elif mode == ATTACK_MODE_RUNE:
+                self.probe_auto_attack_button.setTitle_("Probar runa")
             else:
                 self.probe_auto_attack_button.setTitle_("Probar clic")
 
     def attackModeChanged_(self, _sender) -> None:
         self._persist_auto_attack_settings()
         self._update_attack_mode_ui()
-        self.last_event = f"Modo ataque: {self._read_attack_mode()}"
+        self.last_event = f"Modo ataque: {self._attack_mode_label()}"
         self.refresh_log()
 
     @objc.python_method
@@ -2034,6 +2755,11 @@ class AppController(NSObject):
             attack_key_code=self._read_attack_key_code(),
             use_attack_key=self.auto_attack_settings.use_attack_key,
             require_cam_target=self.auto_attack_settings.require_cam_target,
+            rune_key_code=self._read_attack_key_code(),
+            rune_activate_delay_ms=self.auto_attack_settings.rune_activate_delay_ms,
+            rune_require_battle_target=self.auto_attack_settings.rune_require_battle_target,
+            rune_players_only=self.auto_attack_settings.rune_players_only,
+            rune_return_mouse=self.auto_attack_settings.rune_return_mouse,
         )
 
     @objc.python_method
@@ -2081,8 +2807,13 @@ class AppController(NSObject):
                 return
             self.auto_attack_count = 0
             self._start_auto_attack_timer()
-            self.last_event = "Auto ataque activado"
-            self.last_tick_reason = "Auto ataque ON"
+            self.last_event = f"Auto ataque activado ({self._attack_mode_label(mode)})"
+            if mode in (ATTACK_MODE_MAP_TILE, ATTACK_MODE_RUNE):
+                self.last_tick_reason = (
+                    "Calibrá mapa: mouse sobre tu personaje → «Calibrar mapa»"
+                )
+            else:
+                self.last_tick_reason = "Auto ataque ON"
         else:
             self._stop_auto_attack_timer()
             self.last_event = "Auto ataque desactivado"
@@ -2224,6 +2955,11 @@ class AppController(NSObject):
             attack_key_code=settings.attack_key_code,
             use_attack_key=settings.use_attack_key,
             require_cam_target=False,
+            rune_key_code=settings.rune_key_code,
+            rune_activate_delay_ms=settings.rune_activate_delay_ms,
+            rune_require_battle_target=settings.rune_require_battle_target,
+            rune_players_only=settings.rune_players_only,
+            rune_return_mouse=settings.rune_return_mouse,
         )
         cam_path = self.cam_hp_watcher.current_cam_path() or self.last_hp_cam_path
         if settings.mode != ATTACK_MODE_INJECT:
@@ -2267,6 +3003,16 @@ class AppController(NSObject):
                     self.last_tick_reason = "Auto ataque: sin creature_id (.cam)"
                     if self.auto_attack_count == 0 or self.auto_attack_count % 10 == 0:
                         debug_log.log("auto-ataque skip: sin creature_id (0x6B/0x6C)")
+                    return
+            elif settings.mode == ATTACK_MODE_RUNE:
+                if (
+                    settings.require_cam_target
+                    and settings.rune_require_battle_target
+                    and tracker.battle_target_id is None
+                ):
+                    self.last_tick_reason = "Auto ataque: sin battle target id"
+                    if self.auto_attack_count == 0 or self.auto_attack_count % 10 == 0:
+                        debug_log.log("auto-ataque skip: sin battle target id (modo runa)")
                     return
             elif settings.require_cam_target and not has_attackable_targets(tracker):
                 self.last_tick_reason = "Auto ataque: sin objetivos (.cam)"
@@ -2318,9 +3064,9 @@ class AppController(NSObject):
             age = time.monotonic() - self.last_action_started_at if self.last_action_started_at else 0.0
             return f"Replay mouse ({age:.2f}s)"
         if not self.mana_cast_lock.locked():
-            return "Mana libre"
+            return "Casteo libre"
         age = time.monotonic() - self.last_action_started_at if self.last_action_started_at else 0.0
-        return f"Mana ocupado ({age:.2f}s)"
+        return f"Casteo ocupado ({age:.2f}s)"
 
     def _next_run_token(self) -> int:
         self.run_token += 1
@@ -2337,12 +3083,16 @@ class AppController(NSObject):
 
         mode = self.current_mode()
         is_mana = mode == MODE_MANA
+        is_healing = mode == MODE_HEALING
+        is_rune = mode == MODE_RUNE
         is_hotkeys = mode == MODE_HOTKEYS
         is_recorder = mode == MODE_RECORDER
 
         if self.title_label is not None:
             mode_titles = {
                 MODE_MANA: "Mana — utevo lux",
+                MODE_HEALING: "Curación — exura",
+                MODE_RUNE: "Runa — blank + spell",
                 MODE_HOTKEYS: "Teclas F1–F12",
                 MODE_RECORDER: "Grabador de mouse",
             }
@@ -2370,17 +3120,25 @@ class AppController(NSObject):
             self.count_label.setStringValue_(
                 f"Mana: {self.current_visible_mana_text()} ({self.mana_source_label()}) · "
                 f"Lanzamientos: {self.action_count}"
-                + (f" · Auto ataque: {self.auto_attack_count}" if self.auto_attack_enabled else "")
+            )
+        elif is_healing:
+            stats = self.cam_hp_watcher.stats
+            heal_state = "ON" if self.auto_heal_settings.enabled else "OFF"
+            self.count_label.setStringValue_(
+                f"HP: {stats.hp_label()} · Auto curación {heal_state} · Curas: {self.auto_heal_count}"
+            )
+        elif is_rune:
+            self.count_label.setStringValue_(
+                f"Mana: {self.current_visible_mana_text()} ({self.mana_source_label()}) · "
+                f"Blanks: {self.rune_blank_count} · Runas: {self.rune_spell_count}"
             )
         elif is_hotkeys:
             self.count_label.setStringValue_(
-                "Envía F1–F12 al juego — no hace falta pulsar Iniciar"
-                + (f" · Auto ataque: {self.auto_attack_count}" if self.auto_attack_enabled else "")
+                "F1–F12 o botón Logout — no hace falta pulsar Iniciar"
             )
         else:
             self.count_label.setStringValue_(
                 f"Eventos grabados: {len(self.recorded_mouse_events)} · Vueltas: {self.action_count}"
-                + (f" · Auto ataque: {self.auto_attack_count}" if self.auto_attack_enabled else "")
             )
 
         if self.mode_hint_label is not None:
@@ -2413,6 +3171,23 @@ class AppController(NSObject):
                 self.start_button.setTitle_("Iniciar")
                 self.start_button.setEnabled_(False)
                 self.start_button.setToolTip_("En modo Teclas no hace falta iniciar — usa F1–F12 directamente")
+            elif is_healing:
+                self.start_button.setTitle_("Iniciar")
+                self.start_button.setEnabled_(False)
+                self.start_button.setToolTip_(
+                    "En modo Curación activa la casilla Auto curación — no hace falta Iniciar"
+                )
+            elif is_rune:
+                self.start_button.setTitle_("Iniciar")
+                self.start_button.setEnabled_(
+                    not self.active
+                    and not self.mouse_recording
+                    and self.recorder_start_timer is None
+                    and not self.mouse_replaying
+                )
+                self.start_button.setToolTip_(
+                    f"Primero lanza {RUNE_BLANK_SPELL} a {RUNE_BLANK_MANA} mana y luego tu spell al llegar a la mana requerida"
+                )
             else:
                 self.start_button.setTitle_("Iniciar")
                 self.start_button.setEnabled_(
@@ -2442,10 +3217,10 @@ class AppController(NSObject):
             self.target_window_popup.setEnabled_(not locked)
         if self.refresh_windows_button:
             self.refresh_windows_button.setEnabled_(not locked)
-        self.key_popup.setEnabled_(not locked and not is_recorder)
-        self.key_popup.setHidden_(is_recorder)
+        self.key_popup.setEnabled_(False)
+        self.key_popup.setHidden_(True)
         if self.key_label:
-            self.key_label.setHidden_(is_recorder)
+            self.key_label.setHidden_(True)
         if self.auto_attack_button is not None:
             self.auto_attack_button.setEnabled_(not locked and not is_recorder)
         if self.attack_mode_popup is not None:
@@ -2467,20 +3242,48 @@ class AppController(NSObject):
             self.hotkeys_card.setHidden_(not is_hotkeys)
         for btn in self.hotkey_buttons:
             btn.setEnabled_(not locked and not self.mouse_recording and not self.mouse_replaying)
+        if self.hotkey_logout_button is not None:
+            self.hotkey_logout_button.setEnabled_(
+                not locked and not self.mouse_recording and not self.mouse_replaying
+            )
         if self.spell_label:
-            self.spell_label.setHidden_(not is_mana)
+            if is_healing:
+                self.spell_label.setStringValue_("Hechizo")
+                self.spell_label.setHidden_(False)
+            elif is_rune:
+                self.spell_label.setStringValue_("Spell runa")
+                self.spell_label.setHidden_(False)
+            else:
+                self.spell_label.setStringValue_("Conjuro")
+                self.spell_label.setHidden_(not is_mana)
         if self.spell_field:
             self.spell_field.setEnabled_(not locked)
-            self.spell_field.setHidden_(not is_mana)
+            self.spell_field.setHidden_(not (is_mana or is_rune))
+        if self.heal_spell_popup is not None:
+            self.heal_spell_popup.setEnabled_(not locked)
+            self.heal_spell_popup.setHidden_(not is_healing)
+        if self.heal_min_hp_label is not None:
+            self.heal_min_hp_label.setHidden_(not is_healing)
+        if self.heal_min_hp_field is not None:
+            self.heal_min_hp_field.setEnabled_(not locked)
+            self.heal_min_hp_field.setHidden_(not is_healing)
+        if self.heal_delay_label is not None:
+            self.heal_delay_label.setHidden_(not is_healing)
+        if self.auto_heal_button is not None:
+            self.auto_heal_button.setEnabled_(not locked)
+            self.auto_heal_button.setHidden_(not is_healing)
         if self.interval_label:
-            self.interval_label.setHidden_(is_recorder)
+            self.interval_label.setHidden_(is_recorder or is_healing or is_rune)
+        if self.heal_delay_label is not None:
+            self.heal_delay_label.setHidden_(not is_healing)
         self.interval_field.setEnabled_(not locked)
-        self.interval_field.setHidden_(is_recorder)
+        self.interval_field.setHidden_(is_recorder or is_rune or (not is_mana and not is_healing))
         if self.min_mana_label:
-            self.min_mana_label.setHidden_(not is_mana)
+            self.min_mana_label.setHidden_(not (is_mana or is_rune))
+            self.min_mana_label.setStringValue_("Mana spell" if is_rune else "Mana mín.")
         if self.min_mana_field:
             self.min_mana_field.setEnabled_(not locked)
-            self.min_mana_field.setHidden_(not is_mana)
+            self.min_mana_field.setHidden_(not (is_mana or is_rune))
 
         cam_path_ok = bool(self.cam_hp_watcher.current_cam_path())
         if self.cam_study_play_button is not None:
@@ -2506,24 +3309,44 @@ class AppController(NSObject):
             else:
                 title = "3→3←"
             self.cam_walk_button.setTitle_(title)
+        step_locked = (
+            self.active
+            or self.mouse_recording
+            or self.mouse_replaying
+            or self.cam_study.is_recording
+            or self.cam_walk_holding
+            or self.cam_walk_in_progress
+            or self.cam_step_in_progress
+        )
+        for step_btn in (self.cam_step_left_button, self.cam_step_right_button):
+            if step_btn is not None:
+                step_btn.setEnabled_(cam_path_ok and not step_locked)
 
         if self.battle_section_label is not None:
             if is_mana:
                 self.battle_section_label.setStringValue_("Mana (.cam)")
+            elif is_healing:
+                self.battle_section_label.setStringValue_("Curación (.cam)")
+            elif is_rune:
+                self.battle_section_label.setStringValue_("Runa (.cam)")
             elif is_hotkeys:
-                self.battle_section_label.setStringValue_("Hotkeys")
+                self.battle_section_label.setStringValue_("Teclas rápidas")
             else:
-                self.battle_section_label.setStringValue_("Recorder mouse")
+                self.battle_section_label.setStringValue_("Grabador de mouse")
         if self.calibration_label is not None:
             if is_mana:
                 self.calibration_label.setStringValue_(self._cam_mana_summary())
+            elif is_healing:
+                self.calibration_label.setStringValue_(self._healing_summary())
+            elif is_rune:
+                self.calibration_label.setStringValue_(self._rune_summary())
             elif is_hotkeys:
                 self.calibration_label.setStringValue_("Teclas F1–F12 al juego")
             else:
                 self.calibration_label.setStringValue_(self.recorded_mouse_summary())
         if self.detect_button is not None:
             inner = self._panel_inner
-            if is_mana:
+            if is_mana or is_healing or is_rune:
                 self.detect_button.setHidden_(True)
             else:
                 self.detect_button.setHidden_(False)
@@ -2531,7 +3354,7 @@ class AppController(NSObject):
                 self.detect_button.setFrame_(NSMakeRect(14, 14, (inner - 28 - GAP) / 2, 32))
         if self.auto_detect_button is not None:
             inner = self._panel_inner
-            if is_mana:
+            if is_mana or is_healing or is_rune:
                 self.auto_detect_button.setHidden_(False)
                 self.auto_detect_button.setEnabled_(not locked)
                 self.auto_detect_button.setTitle_("Refrescar .cam")
@@ -2541,7 +3364,7 @@ class AppController(NSObject):
         if self.probe_button is not None:
             inner = self._panel_inner
             self.probe_button.setHidden_(False)
-            if is_mana:
+            if is_mana or is_healing or is_rune:
                 self.probe_button.setTitle_("Probar .cam")
                 self.probe_button.setFrame_(NSMakeRect(14, 14, inner - 28, 32))
             elif is_recorder:
@@ -3061,7 +3884,7 @@ class AppController(NSObject):
             return
 
     def autoDetectMana_(self, _sender) -> None:
-        if self.current_mode() != MODE_MANA:
+        if self.current_mode() not in (MODE_MANA, MODE_HEALING, MODE_RUNE):
             return
         self.last_event = "Refrescar .cam"
         self._refresh_cam_stats(force=True)
@@ -3088,6 +3911,45 @@ class AppController(NSObject):
                 self._build_cam_technical_report(),
             )
             return
+        if self.current_mode() == MODE_HEALING:
+            self.last_event = "Probar .cam (healing)"
+            self._refresh_cam_stats(force=True)
+            stats = self.cam_hp_watcher.stats
+            self.last_error = "—" if stats.has_hp() else "Sin HP en .cam"
+            self.last_tick_reason = self._healing_summary()
+            debug_log.log(f"heal probe .cam stats={stats.summary_line()}")
+            self._show_text_alert(
+                "Prueba .cam — healing",
+                "\n".join(
+                    [
+                        self._healing_summary(),
+                        f"Stats: {stats.summary_line()}",
+                        f"Auto curación: {'ON' if self.auto_heal_settings.enabled else 'OFF'}",
+                        f"Curas enviadas: {self.auto_heal_count}",
+                    ]
+                ),
+            )
+            return
+        if self.current_mode() == MODE_RUNE:
+            self.last_event = "Probar .cam (runa)"
+            self._refresh_cam_stats(force=True)
+            stats = self.cam_hp_watcher.stats
+            mana = stats.mana
+            self.last_error = "—" if mana is not None else "Sin mana en .cam"
+            self.last_tick_reason = self._rune_summary()
+            debug_log.log(f"rune probe .cam mana={mana} stats={stats.summary_line()}")
+            self._show_text_alert(
+                "Prueba .cam — runa",
+                "\n".join(
+                    [
+                        self._rune_summary(),
+                        f"Stats: {stats.summary_line()}",
+                        f"Blanks: {self.rune_blank_count}",
+                        f"Runas hechas: {self.rune_spell_count}",
+                    ]
+                ),
+            )
+            return
 
 
     @objc.python_method
@@ -3102,9 +3964,10 @@ class AppController(NSObject):
         self.mode = mode_now
         self.last_event = f"Click Iniciar ({self.current_mode_label()})"
         self.last_tick_reason = "Validando requisitos"
+        spell_label = self.current_rune_text() if mode_now == MODE_RUNE else self.current_mana_text()
         debug_log.log(
             f"START click modo={self.current_mode_label()} intervalo={self.read_interval()} "
-            f"conjuro={self.current_mana_text()!r}"
+            f"conjuro={spell_label!r}"
         )
 
         if not accessibility_granted():
@@ -3136,6 +3999,9 @@ class AppController(NSObject):
             return
 
         if self.current_mode() == MODE_MANA:
+            if self._require_background_target("Modo mana", show_alert=True) is None:
+                self.refresh_log()
+                return
             if not self._ensure_cam_mana():
                 self.last_error = "Sin mana en .cam"
                 debug_log.log("START mana bloqueado: sin .cam / 0xA0")
@@ -3168,7 +4034,51 @@ class AppController(NSObject):
             self._start_timer(
                 f"INICIAR mana conjuro={self.mana_text} minimo={self.min_mana} cada {self.interval_ms}ms"
             )
-            self.requestReturnFocus()
+            return
+
+        if self.current_mode() == MODE_RUNE:
+            if self._require_background_target("Modo runa", show_alert=True) is None:
+                self.refresh_log()
+                return
+            rune_spell = self.current_rune_text()
+            rune_mana = self.read_rune_mana()
+            if not rune_spell:
+                self.last_error = "Falta spell"
+                self._show_alert(
+                    "Falta spell de runa",
+                    "Escribe el spell de la runa antes de iniciar.",
+                )
+                return
+            if not self._ensure_cam_mana():
+                self.last_error = "Sin mana en .cam"
+                debug_log.log("START runa bloqueado: sin .cam / 0xA0")
+                self._show_alert(
+                    "Sin datos .cam",
+                    "Activa grabacion CAM en el cliente, entra al personaje y vuelve a intentar.",
+                )
+                return
+            self._refresh_cam_stats(force=True)
+            if not self.cam_is_live:
+                self.last_error = "CAM sin trafico nuevo"
+                debug_log.log("START runa bloqueado: CAM congelado")
+                self._show_alert(
+                    "CAM no está en vivo",
+                    "El archivo .cam no recibe tráfico nuevo.\n\n"
+                    "Inicia una grabación CAM nueva en el cliente y verifica "
+                    "que el byte offset sube mientras juegas.",
+                )
+                return
+            self._next_run_token()
+            self.interval_ms = DEFAULT_MANA_INTERVAL_MS
+            self.rune_text = rune_spell
+            self.rune_mana = rune_mana
+            self.rune_waiting_spell = False
+            self.rune_blank_count = 0
+            self.rune_spell_count = 0
+            self.last_error = "—"
+            self._start_timer(
+                f"INICIAR runa spell={self.rune_text} blank={RUNE_BLANK_SPELL} mana_spell={self.rune_mana}"
+            )
             return
 
 
@@ -3218,12 +4128,15 @@ class AppController(NSObject):
                 "Activa Ramonia en Privacidad > Accesibilidad para enviar logout al juego.",
             )
             return
+        if self._require_background_target("Logout manual", show_alert=True) is None:
+            self.refresh_log()
+            return
 
         alert = NSAlert.alloc().init()
         alert.setMessageText_("Logout del juego")
         alert.setInformativeText_(
-            "Detiene el macro y envia Ctrl+L al cliente (logout habitual en Tibia/OT).\n"
-            "Confirma solo si el juego esta al frente."
+            "Detiene el macro y envia Ctrl+L al juego.\n"
+            "Activa la ventana del juego un instante, envia la tecla y devuelve el foco al macro."
         )
         alert.addButtonWithTitle_("Logout")
         alert.addButtonWithTitle_("Cancelar")
@@ -3243,14 +4156,16 @@ class AppController(NSObject):
 
         def _send_logout() -> None:
             try:
-                self.performSelectorOnMainThread_withObject_waitUntilDone_(
-                    "returnFocusToTrackedApp:", None, True
+                ok = self._send_game_input_with_focus(
+                    logout_from_game_global,
+                    action="Logout manual",
                 )
-                time.sleep(0.2)
-                logout_from_game()
-                self.last_error = "—"
-                self.last_event = "Logout enviado (Ctrl+L)"
-                debug_log.log("logout Ctrl+L enviado")
+                if ok:
+                    self.last_error = "—"
+                    self.last_event = "Logout enviado (Ctrl+L)"
+                    debug_log.log("logout Ctrl+L enviado con pulso de foco")
+                else:
+                    self.last_event = "No se pudo enviar logout"
             except Exception as exc:
                 self.last_error = f"{exc.__class__.__name__}: {exc}"
                 self.last_event = "Error en logout"
@@ -3268,6 +4183,32 @@ class AppController(NSObject):
         threading.Thread(target=self._send_game_hotkey, args=(key_code, name), daemon=True).start()
         self.refresh_log()
 
+    def pressGameLogout_(self, _sender) -> None:
+        self.last_event = "Logout..."
+        self.last_tick_reason = "Enviando Ctrl+L al juego"
+        debug_log.log("hotkey logout trigger")
+        threading.Thread(target=self._send_game_logout, daemon=True).start()
+        self.refresh_log()
+
+    @objc.python_method
+    def _send_game_logout(self) -> None:
+        try:
+            ok = self._send_game_input_with_focus(
+                logout_from_game_global,
+                action="Logout teclas",
+            )
+            if ok:
+                self.last_error = "—"
+                self.last_event = "Logout enviado (Ctrl+L)"
+                debug_log.log("hotkey logout Ctrl+L enviado con pulso de foco")
+            else:
+                self.last_event = "No se pudo enviar logout"
+        except Exception as exc:
+            self.last_error = f"{exc.__class__.__name__}: {exc}"
+            self.last_event = "Error logout"
+            debug_log.log_exception("ERROR hotkey logout", exc)
+        self.performSelectorOnMainThread_withObject_waitUntilDone_("refreshLog:", None, False)
+
     @objc.python_method
     def _send_game_hotkey(self, key_code: int, name: str) -> None:
         if not accessibility_granted():
@@ -3276,12 +4217,15 @@ class AppController(NSObject):
             self.performSelectorOnMainThread_withObject_waitUntilDone_("refreshLog:", None, False)
             return
         try:
-            self.requestReturnFocus()
-            time.sleep(0.12)
-            press_key(key_code)
+            pid = self._require_background_target(f"Hotkey {name}")
+            if pid is None:
+                return
+            press_key(key_code, pid=pid)
             self.last_event = f"Hotkey {name} enviada al juego"
             self.last_error = "—"
-            debug_log.log(f"hotkey {name} code={key_code}")
+            debug_log.log(
+                f"hotkey {name} code={key_code} background={'si' if pid is not None else 'no'}"
+            )
         except Exception as exc:
             self.last_error = f"{exc.__class__.__name__}: {exc}"
             self.last_event = f"Error hotkey {name}"
@@ -3320,6 +4264,17 @@ class AppController(NSObject):
             self.slow_worker_warned = False
             self.last_tick_reason = f"Worker lanzado tick={self.tick_counter}"
             threading.Thread(target=self._cast_mana_spell, args=(token,), daemon=True).start()
+            return
+        if self.mode == MODE_RUNE:
+            if not self.mana_cast_lock.acquire(blocking=False):
+                age = time.monotonic() - self.last_action_started_at if self.last_action_started_at else 0.0
+                self.busy_skip_count += 1
+                self.last_tick_reason = f"Tick runa saltado: worker ocupado {age:.2f}s"
+                return
+            self.busy_skip_count = 0
+            self.slow_worker_warned = False
+            self.last_tick_reason = f"Worker runa lanzado tick={self.tick_counter}"
+            threading.Thread(target=self._cast_rune_spell_cycle, args=(token,), daemon=True).start()
             return
 
 
@@ -3362,7 +4317,10 @@ class AppController(NSObject):
                 return
 
             self.last_event = f"Enviando conjuro {spell} con mana {mana} ({mana_source})"
-            cast_spell(spell)
+            pid = self._require_background_target(f"Mana {spell}")
+            if pid is None:
+                return
+            cast_spell(spell, pid=pid)
             if not self._is_token_current(token):
                 return
             self.last_action_finished_at = time.monotonic()
@@ -3372,7 +4330,8 @@ class AppController(NSObject):
             self.last_event = f"Mana {spell} OK ({mana}, {mana_source})"
             self.last_error = "—"
             debug_log.log(
-                f"mana ok conjuro={spell} mana={mana} duracion={self.last_action_ms}ms total={self.action_count}"
+                f"mana ok conjuro={spell} mana={mana} duracion={self.last_action_ms}ms "
+                f"total={self.action_count} background={'si' if pid is not None else 'no'}"
             )
         except Exception as exc:
             self.last_action_finished_at = time.monotonic()
@@ -3382,6 +4341,113 @@ class AppController(NSObject):
             self.last_event = "Fallo enviando conjuro"
             self.last_error = f"{exc.__class__.__name__}: {exc}"
             debug_log.log_exception("ERROR mana", exc)
+        finally:
+            self.mana_cast_lock.release()
+            self.performSelectorOnMainThread_withObject_waitUntilDone_("refreshUi:", None, False)
+
+    def _cast_rune_spell_cycle(self, token: int) -> None:
+        try:
+            if not self._is_token_current(token):
+                return
+            rune_spell = self.rune_text
+            rune_mana = self.rune_mana
+            self.last_action_started_at = time.monotonic()
+            self.last_event = "Leyendo mana para runa"
+            debug_log.log(
+                f"runa start spell={rune_spell!r} mana_spell={rune_mana} "
+                f"esperando_spell={self.rune_waiting_spell} tick={self.tick_counter}"
+            )
+            self._refresh_cam_stats(force=True)
+            mana, mana_source = self._read_mana_for_cast()
+            self.last_visible_mana = mana
+            self.last_visible_mana_at = time.monotonic()
+            if not self.cam_is_live:
+                self.last_action_finished_at = time.monotonic()
+                self.last_action_ms = int((self.last_action_finished_at - self.last_action_started_at) * 1000)
+                self.last_tick_reason = "CAM congelado — stats desactualizados"
+                self.last_event = "No se hace runa (CAM sin trafico nuevo)"
+                self.last_error = "Inicia grabacion CAM en vivo"
+                debug_log.log(f"runa skip cam-stale duracion={self.last_action_ms}ms")
+                return
+            if mana is None:
+                self.last_action_finished_at = time.monotonic()
+                self.last_action_ms = int((self.last_action_finished_at - self.last_action_started_at) * 1000)
+                self.last_tick_reason = "Sin mana en .cam"
+                self.last_event = "No se pudo leer mana"
+                self.last_error = "Activa grabacion CAM en el cliente"
+                debug_log.log(f"runa skip no-read duracion={self.last_action_ms}ms")
+                return
+
+            if self.rune_waiting_spell:
+                if mana < rune_mana:
+                    self.last_action_finished_at = time.monotonic()
+                    self.last_action_ms = int((self.last_action_finished_at - self.last_action_started_at) * 1000)
+                    self.last_tick_reason = f"Esperando mana spell: {mana} < {rune_mana}"
+                    self.last_event = f"Blank listo; esperando {rune_mana} mana"
+                    self.last_error = f"Mana actual {mana}"
+                    debug_log.log(
+                        f"runa wait spell actual={mana} minimo={rune_mana} duracion={self.last_action_ms}ms"
+                    )
+                    return
+                self.last_event = f"Lanzando spell de runa {rune_spell} con mana {mana} ({mana_source})"
+                pid = self._require_background_target(f"Runa {rune_spell}")
+                if pid is None:
+                    return
+                cast_spell(rune_spell, pid=pid)
+                if not self._is_token_current(token):
+                    return
+                self.last_action_finished_at = time.monotonic()
+                self.last_action_ms = int((self.last_action_finished_at - self.last_action_started_at) * 1000)
+                self.action_count += 1
+                self.rune_spell_count += 1
+                self.rune_waiting_spell = False
+                self.last_tick_reason = f"Spell runa enviado con mana {mana} ({self.last_action_ms} ms)"
+                self.last_event = f"Runa {rune_spell} OK ({mana}, {mana_source})"
+                self.last_error = "—"
+                debug_log.log(
+                    f"runa spell ok spell={rune_spell!r} mana={mana} duracion={self.last_action_ms}ms "
+                    f"runas={self.rune_spell_count} background={'si' if pid is not None else 'no'}"
+                )
+                return
+
+            if mana < RUNE_BLANK_MANA:
+                self.last_action_finished_at = time.monotonic()
+                self.last_action_ms = int((self.last_action_finished_at - self.last_action_started_at) * 1000)
+                self.last_tick_reason = f"Esperando {RUNE_BLANK_MANA} mana para {RUNE_BLANK_SPELL}: {mana}"
+                self.last_event = f"Esperando mana para {RUNE_BLANK_SPELL}"
+                self.last_error = f"Mana actual {mana}"
+                debug_log.log(
+                    f"runa wait blank actual={mana} minimo={RUNE_BLANK_MANA} duracion={self.last_action_ms}ms"
+                )
+                return
+
+            self.last_event = f"Lanzando {RUNE_BLANK_SPELL} con mana {mana} ({mana_source})"
+            pid = self._require_background_target(RUNE_BLANK_SPELL)
+            if pid is None:
+                return
+            cast_spell(RUNE_BLANK_SPELL, pid=pid)
+            if not self._is_token_current(token):
+                return
+            self.last_action_finished_at = time.monotonic()
+            self.last_action_ms = int((self.last_action_finished_at - self.last_action_started_at) * 1000)
+            self.action_count += 1
+            self.rune_blank_count += 1
+            self.rune_waiting_spell = True
+            self.last_tick_reason = f"{RUNE_BLANK_SPELL} enviado; ahora espera {rune_mana} mana"
+            self.last_event = f"Blank OK ({mana}, {mana_source})"
+            self.last_error = "—"
+            debug_log.log(
+                f"runa blank ok mana={mana} duracion={self.last_action_ms}ms blanks={self.rune_blank_count} "
+                f"background={'si' if pid is not None else 'no'}"
+            )
+        except Exception as exc:
+            self.last_action_finished_at = time.monotonic()
+            if self.last_action_started_at:
+                self.last_action_ms = int((self.last_action_finished_at - self.last_action_started_at) * 1000)
+            self.last_tick_reason = "Error en worker runa"
+            self.last_event = "Fallo creando runa"
+            self.last_error = f"{exc.__class__.__name__}: {exc}"
+            debug_log.log_exception("ERROR runa", exc)
         finally:
             self.mana_cast_lock.release()
             self.performSelectorOnMainThread_withObject_waitUntilDone_("refreshUi:", None, False)
@@ -3470,23 +4536,15 @@ class AppController(NSObject):
         if self.hp_card:
             self.hp_card.setFrame_(NSMakeRect(MARGIN, y, inner, STATS_CAM_H))
         if self.hp_value_label:
-            self.hp_value_label.setFrame_(NSMakeRect(14, STATS_CAM_H - 44, inner - 28, 20))
+            self.hp_value_label.setFrame_(NSMakeRect(14, STATS_CAM_H - 54, inner - 28, 20))
         if self.hp_pos_label:
-            self.hp_pos_label.setFrame_(NSMakeRect(14, STATS_CAM_H - 62, inner - 28, 18))
+            self.hp_pos_label.setFrame_(NSMakeRect(14, STATS_CAM_H - 74, inner - 28, 18))
         if self.hp_region_label:
-            self.hp_region_label.setFrame_(NSMakeRect(14, STATS_CAM_H - 80, inner - 28, 18))
+            self.hp_region_label.setFrame_(NSMakeRect(14, STATS_CAM_H - 92, inner - 28, 18))
         if self.hp_status_field:
-            self.hp_status_field.setFrame_(NSMakeRect(92, 8, max(80.0, inner - 360), 28))
-        if self.auto_attack_button:
-            self.auto_attack_button.setFrame_(NSMakeRect(inner - 132, STATS_CAM_H - 28, 118, 22))
-        if self.attack_mode_popup:
-            self.attack_mode_popup.setFrame_(NSMakeRect(170, STATS_CAM_H - 30, 230, 26))
-        if self.calibrate_battle_button:
-            self.calibrate_battle_button.setFrame_(NSMakeRect(inner - 250, 8, 108, 22))
-        if self.calibrate_map_button:
-            self.calibrate_map_button.setFrame_(NSMakeRect(inner - 250, 8, 108, 22))
-        if self.probe_auto_attack_button:
-            self.probe_auto_attack_button.setFrame_(NSMakeRect(inner - 134, 8, 88, 22))
+            self.hp_status_field.setFrame_(NSMakeRect(14, 8, max(80.0, inner - 28), 24))
+        if self.player_guard_button:
+            self.player_guard_button.setFrame_(NSMakeRect(inner - 238, STATS_CAM_H - 28, 224, 22))
 
         y -= GAP + cam_h
         if self.cam_log_card:
@@ -3494,6 +4552,8 @@ class AppController(NSObject):
         btn_y = cam_h - 30
         for btn, bx, bw in (
             (self.cam_walk_button, 14, 80),
+            (self.cam_step_left_button, 100, 28),
+            (self.cam_step_right_button, 132, 28),
             (self.cam_study_play_button, inner - 422, 56),
             (self.cam_study_stop_button, inner - 358, 56),
             (self.open_players_button, inner - 294, 72),
@@ -3520,25 +4580,39 @@ class AppController(NSObject):
         y -= GAP + CFG_CARD_H
         if self.cfg_card:
             self.cfg_card.setFrame_(NSMakeRect(MARGIN, y, inner, CFG_CARD_H))
-        field_w = max(100.0, (inner - 28 - 3 * GAP) / 4)
+        field_w = max(110.0, (inner - 28 - 2 * GAP) / 3)
         label_y = CFG_CARD_H - 30
+        col1_x = 14.0
+        col2_x = col1_x + field_w + GAP
+        col3_x = col1_x + 2 * (field_w + GAP)
+        interval_x = col3_x if self.current_mode() == MODE_HEALING else col2_x
+        min_mana_x = col2_x if self.current_mode() == MODE_RUNE else col3_x
         if self.key_popup:
-            self.key_popup.setFrame_(NSMakeRect(14, CFG_CARD_H - 58, field_w, 28))
+            self.key_popup.setFrame_(NSMakeRect(-200, -200, 1, 1))
         if self.key_label:
-            self.key_label.setFrame_(NSMakeRect(14, label_y, field_w, 20))
-        spell_x = 14 + field_w + GAP
+            self.key_label.setFrame_(NSMakeRect(-200, -200, 1, 1))
         if self.spell_field:
-            self.spell_field.setFrame_(NSMakeRect(spell_x, CFG_CARD_H - 58, field_w, 28))
+            self.spell_field.setFrame_(NSMakeRect(col1_x, CFG_CARD_H - 58, field_w, 28))
         if self.spell_label:
-            self.spell_label.setFrame_(NSMakeRect(spell_x, label_y, field_w, 20))
+            self.spell_label.setFrame_(NSMakeRect(col1_x, label_y, field_w, 20))
         if self.interval_field:
-            self.interval_field.setFrame_(NSMakeRect(spell_x + field_w + GAP, CFG_CARD_H - 58, field_w * 0.7, 28))
+            self.interval_field.setFrame_(NSMakeRect(interval_x, CFG_CARD_H - 58, field_w, 28))
         if self.interval_label:
-            self.interval_label.setFrame_(NSMakeRect(spell_x + field_w + GAP, label_y, field_w, 20))
+            self.interval_label.setFrame_(NSMakeRect(interval_x, label_y, field_w, 20))
+        if self.heal_spell_popup:
+            self.heal_spell_popup.setFrame_(NSMakeRect(col1_x, CFG_CARD_H - 58, field_w, 28))
+        if self.heal_min_hp_field:
+            self.heal_min_hp_field.setFrame_(NSMakeRect(col2_x, CFG_CARD_H - 58, field_w, 28))
+        if self.heal_min_hp_label:
+            self.heal_min_hp_label.setFrame_(NSMakeRect(col2_x, label_y, field_w, 20))
+        if self.heal_delay_label:
+            self.heal_delay_label.setFrame_(NSMakeRect(col3_x, label_y, field_w, 20))
+        if self.auto_heal_button:
+            self.auto_heal_button.setFrame_(NSMakeRect(14, MODE_SECTION_H - 78, 220, 22))
         if self.min_mana_field:
-            self.min_mana_field.setFrame_(NSMakeRect(spell_x + (field_w + GAP) * 2, CFG_CARD_H - 58, field_w * 0.6, 28))
+            self.min_mana_field.setFrame_(NSMakeRect(min_mana_x, CFG_CARD_H - 58, field_w, 28))
         if self.min_mana_label:
-            self.min_mana_label.setFrame_(NSMakeRect(spell_x + (field_w + GAP) * 2, label_y, field_w, 20))
+            self.min_mana_label.setFrame_(NSMakeRect(min_mana_x, label_y, field_w, 20))
 
         y -= GAP + MODE_SECTION_H
         if self.battle_card:
@@ -3555,18 +4629,20 @@ class AppController(NSObject):
                 bx = 14 + col * (hk_btn_w + gap)
                 by = MODE_SECTION_H - 58 - row * (btn_h + 6)
                 btn.setFrame_(NSMakeRect(bx, by, hk_btn_w, btn_h))
+            if self.hotkey_logout_button:
+                self.hotkey_logout_button.setFrame_(NSMakeRect(inner - 114, MODE_SECTION_H - 30, 100, 26))
         if self.calibration_label:
             self.calibration_label.setFrame_(NSMakeRect(14, MODE_SECTION_H - 42, inner - 28, 20))
         bat_btn_w = max(48.0, (inner - 28 - GAP) / 2)
         if self._view_is_visible(self.detect_button):
             self.detect_button.setFrame_(NSMakeRect(14, 14, bat_btn_w, 32))
         if self._view_is_visible(self.auto_detect_button):
-            ay = 50 if self.mode == MODE_MANA else 14
-            aw = inner - 28 if self.mode == MODE_MANA else bat_btn_w
-            ax = 14 if self.mode == MODE_MANA else 14 + bat_btn_w + GAP
+            ay = 50 if self.mode in (MODE_MANA, MODE_HEALING, MODE_RUNE) else 14
+            aw = inner - 28 if self.mode in (MODE_MANA, MODE_HEALING, MODE_RUNE) else bat_btn_w
+            ax = 14 if self.mode in (MODE_MANA, MODE_HEALING, MODE_RUNE) else 14 + bat_btn_w + GAP
             self.auto_detect_button.setFrame_(NSMakeRect(ax, ay, aw, 32))
         if self._view_is_visible(self.probe_button):
-            if self.mode == MODE_MANA:
+            if self.mode in (MODE_MANA, MODE_HEALING, MODE_RUNE):
                 self.probe_button.setFrame_(NSMakeRect(14, 14, inner - 28, 32))
             else:
                 self.probe_button.setFrame_(NSMakeRect(14 + bat_btn_w + GAP, 14, bat_btn_w, 32))
@@ -3574,16 +4650,20 @@ class AppController(NSObject):
         y -= GAP + FOOTER_H
         if self.footer_card:
             self.footer_card.setFrame_(NSMakeRect(MARGIN, y, inner, FOOTER_H))
-        footer_btn_w = max(100.0, (inner - 28 - 2 * GAP) / 3)
+        footer_btn_w = max(100.0, (inner - 28 - 3 * GAP) / 4)
         if self.open_debug_button:
             self.open_debug_button.setFrame_(NSMakeRect(14, 6, footer_btn_w, 24))
+        if self.open_aim_button:
+            self.open_aim_button.setFrame_(
+                NSMakeRect(14 + footer_btn_w + GAP, 6, footer_btn_w, 24)
+            )
         if self.open_general_log_button:
             self.open_general_log_button.setFrame_(
-                NSMakeRect(14 + footer_btn_w + GAP, 6, footer_btn_w, 24)
+                NSMakeRect(14 + 2 * (footer_btn_w + GAP), 6, footer_btn_w, 24)
             )
         if self.footer_acc_button:
             self.footer_acc_button.setFrame_(
-                NSMakeRect(14 + 2 * (footer_btn_w + GAP), 6, footer_btn_w, 24)
+                NSMakeRect(14 + 3 * (footer_btn_w + GAP), 6, footer_btn_w, 24)
             )
 
         y -= GAP + 22
@@ -3695,9 +4775,19 @@ class AppDelegate(NSObject):
         if not accessibility_granted():
             open_accessibility_settings()
         debug_log.log(f"App iniciada — modo {self.controller.current_mode_label()}")
+        guard_on = self.controller.player_guard_settings.enabled
+        debug_log.log(
+            f"player guard al arrancar: {'ON' if guard_on else 'OFF'} · "
+            f"accesibilidad={'OK' if accessibility_granted() else 'FALTA'}"
+        )
+        if guard_on:
+            self.controller._snapshot_player_guard_baseline()
         self.controller._sync_auto_attack_key_popup()
         self.controller._sync_attack_mode_popup()
         self.controller._update_attack_mode_ui()
+        self.controller._apply_auto_heal_settings_to_ui()
+        if self.controller.auto_heal_settings.enabled:
+            self.controller._start_cam_stats_timer()
         if self.controller.auto_attack_enabled and self.controller.target_window.is_valid():
             self.controller._start_auto_attack_timer()
         AppKit.NSApp.activateIgnoringOtherApps_(True)
@@ -3822,6 +4912,9 @@ class AppDelegate(NSObject):
         diag_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("Diagnóstico…", "showDebugWindow:", "")
         diag_item.setTarget_(self.controller)
         menu.addItem_(diag_item)
+        aim_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("AIM externo…", "showAimWindow:", "")
+        aim_item.setTarget_(self.controller)
+        menu.addItem_(aim_item)
         general_log_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
             "Log general…", "showGeneralLogWindow:", ""
         )
@@ -3978,78 +5071,38 @@ class AppDelegate(NSObject):
         y -= GAP + STATS_CAM_H
         hp_card = card(content, MARGIN, y, INNER, STATS_CAM_H)
         ctrl.hp_card = hp_card
-        hp_card.addSubview_(label("Stats en vivo (.cam)", 14, STATS_CAM_H - 24, 160, size=12, secondary=True))
-        mode_popup = NSPopUpButton.alloc().initWithFrame_(NSMakeRect(170, STATS_CAM_H - 30, 230, 26))
-        for title, _mode in ATTACK_MODE_OPTIONS:
-            mode_popup.addItemWithTitle_(title)
-        mode_popup.setFont_(NSFont.systemFontOfSize_(10))
-        mode_popup.setTarget_(ctrl)
-        mode_popup.setAction_("attackModeChanged:")
-        hp_card.addSubview_(mode_popup)
-        ctrl.attack_mode_popup = mode_popup
+        hp_card.addSubview_(
+            label("Estado del personaje (.cam)", 14, STATS_CAM_H - 24, 240, size=12, secondary=True)
+        )
+        player_guard = NSButton.alloc().initWithFrame_(NSMakeRect(INNER - 238, STATS_CAM_H - 28, 224, 22))
+        player_guard.setButtonType_(NSButtonTypeSwitch)
+        player_guard.setTitle_("Auto logout al ver jugador")
+        player_guard.setFont_(NSFont.systemFontOfSize_(11))
+        player_guard.setTarget_(ctrl)
+        player_guard.setAction_("togglePlayerGuard_:")
+        if ctrl.player_guard_settings.enabled:
+            player_guard.setState_(1)
+        hp_card.addSubview_(player_guard)
+        ctrl.player_guard_button = player_guard
 
-        auto_atk = NSButton.alloc().initWithFrame_(NSMakeRect(INNER - 130, STATS_CAM_H - 28, 120, 22))
-        auto_atk.setButtonType_(NSButtonTypeSwitch)
-        auto_atk.setTitle_("Auto ataque")
-        auto_atk.setFont_(NSFont.systemFontOfSize_(11))
-        auto_atk.setTarget_(ctrl)
-        auto_atk.setAction_("toggleAutoAttack:")
-        if ctrl.auto_attack_enabled:
-            auto_atk.setState_(1)
-        hp_card.addSubview_(auto_atk)
-        ctrl.auto_attack_button = auto_atk
-
-        cal_battle = NSButton.alloc().initWithFrame_(NSMakeRect(INNER - 250, 8, 108, 22))
-        cal_battle.setTitle_("Calibrar battle")
-        cal_battle.setBezelStyle_(NSBezelStyleRounded)
-        cal_battle.setFont_(NSFont.systemFontOfSize_(10))
-        cal_battle.setTarget_(ctrl)
-        cal_battle.setAction_("calibrateBattle:")
-        hp_card.addSubview_(cal_battle)
-        ctrl.calibrate_battle_button = cal_battle
-
-        cal_map = NSButton.alloc().initWithFrame_(NSMakeRect(INNER - 250, 8, 108, 22))
-        cal_map.setTitle_("Calibrar mapa")
-        cal_map.setBezelStyle_(NSBezelStyleRounded)
-        cal_map.setFont_(NSFont.systemFontOfSize_(10))
-        cal_map.setTarget_(ctrl)
-        cal_map.setAction_("calibrateMapCenter:")
-        hp_card.addSubview_(cal_map)
-        ctrl.calibrate_map_button = cal_map
-
-        probe_atk = NSButton.alloc().initWithFrame_(NSMakeRect(INNER - 134, 8, 88, 22))
-        probe_atk.setTitle_("Probar tecla")
-        probe_atk.setBezelStyle_(NSBezelStyleRounded)
-        probe_atk.setFont_(NSFont.systemFontOfSize_(10))
-        probe_atk.setTarget_(ctrl)
-        probe_atk.setAction_("testAutoAttackClick_:")
-        hp_card.addSubview_(probe_atk)
-        ctrl.probe_auto_attack_button = probe_atk
-
-        diag_atk = NSButton.alloc().initWithFrame_(NSMakeRect(14, 8, 72, 22))
-        diag_atk.setTitle_("Diagnóstico")
-        diag_atk.setBezelStyle_(NSBezelStyleRounded)
-        diag_atk.setFont_(NSFont.systemFontOfSize_(10))
-        diag_atk.setTarget_(ctrl)
-        diag_atk.setAction_("probeAutoAttack_:")
-        hp_card.addSubview_(diag_atk)
-
-        hp_val = label("HP — · Mana —", 14, STATS_CAM_H - 44, INNER - 28, size=12, bold=True)
+        hp_val = label("HP — · Mana —", 14, STATS_CAM_H - 54, INNER - 28, size=12, bold=True)
         ctrl.hp_value_label = hp_val
         hp_card.addSubview_(hp_val)
-        hp_pos = label("Posición: —", 14, STATS_CAM_H - 62, INNER - 28, size=11, bold=True)
+        hp_pos = label("Posición: —", 14, STATS_CAM_H - 74, INNER - 28, size=11, bold=True)
         ctrl.hp_pos_label = hp_pos
         hp_card.addSubview_(hp_pos)
-        hp_zone = label("Nv — · Exp — · ML —", 14, STATS_CAM_H - 80, INNER - 28, size=10, secondary=True)
+        hp_zone = label("Nv — · Exp — · ML —", 14, STATS_CAM_H - 92, INNER - 28, size=10, secondary=True)
         ctrl.hp_region_label = hp_zone
         hp_card.addSubview_(hp_zone)
-        hp_status = NSTextField.alloc().initWithFrame_(NSMakeRect(92, 8, INNER - 360, 28))
+        hp_status = NSTextField.alloc().initWithFrame_(NSMakeRect(14, 8, INNER - 28, 24))
         hp_status.setEditable_(False)
         hp_status.setSelectable_(True)
         hp_status.setBezeled_(True)
         hp_status.setDrawsBackground_(True)
-        hp_status.setFont_(NSFont.monospacedSystemFontOfSize_weight_(10, 0.0))
-        hp_status.setStringValue_("Activa grabacion CAM en el cliente Ramonia.")
+        hp_status.setFont_(NSFont.systemFontOfSize_(11))
+        hp_status.setStringValue_(
+            "Activa grabación CAM en el cliente para ver HP, mana y jugadores cercanos."
+        )
         ctrl.hp_status_field = hp_status
         hp_card.addSubview_(hp_status)
 
@@ -4057,7 +5110,7 @@ class AppDelegate(NSObject):
         cam_log_card = card(content, MARGIN, y, INNER, CAM_LOG_H)
         ctrl.cam_log_card = cam_log_card
         cam_log_card.addSubview_(
-            label("Log protocolo (.cam)", 14, CAM_LOG_H - 24, 160, size=12, secondary=True)
+            label("Actividad y protocolo (.cam)", 14, CAM_LOG_H - 24, 180, size=12, secondary=True)
         )
         walk_btn = HoldWalkButton.alloc().initWithFrame_(NSMakeRect(14, CAM_LOG_H - 30, 80, 22))
         walk_btn.setTitle_("3→3←")
@@ -4070,6 +5123,26 @@ class AppDelegate(NSObject):
         )
         cam_log_card.addSubview_(walk_btn)
         ctrl.cam_walk_button = walk_btn
+
+        step_left_btn = NSButton.alloc().initWithFrame_(NSMakeRect(100, CAM_LOG_H - 30, 28, 22))
+        step_left_btn.setTitle_("←")
+        step_left_btn.setBezelStyle_(NSBezelStyleRounded)
+        step_left_btn.setFont_(NSFont.systemFontOfSize_(11))
+        step_left_btn.setTarget_(ctrl)
+        step_left_btn.setAction_("stepWalkLeft:")
+        step_left_btn.setToolTip_("Un paso a la izquierda (confirmado por .cam)")
+        cam_log_card.addSubview_(step_left_btn)
+        ctrl.cam_step_left_button = step_left_btn
+
+        step_right_btn = NSButton.alloc().initWithFrame_(NSMakeRect(132, CAM_LOG_H - 30, 28, 22))
+        step_right_btn.setTitle_("→")
+        step_right_btn.setBezelStyle_(NSBezelStyleRounded)
+        step_right_btn.setFont_(NSFont.systemFontOfSize_(11))
+        step_right_btn.setTarget_(ctrl)
+        step_right_btn.setAction_("stepWalkRight:")
+        step_right_btn.setToolTip_("Un paso a la derecha (confirmado por .cam)")
+        cam_log_card.addSubview_(step_right_btn)
+        ctrl.cam_step_right_button = step_right_btn
 
         study_play_btn = NSButton.alloc().initWithFrame_(NSMakeRect(INNER - 422, CAM_LOG_H - 30, 56, 22))
         study_play_btn.setTitle_("Grabar")
@@ -4145,7 +5218,7 @@ class AppDelegate(NSObject):
         y -= GAP + TARGET_CARD_H
         target_card = card(content, MARGIN, y, INNER, TARGET_CARD_H)
         ctrl.target_card = target_card
-        target_card.addSubview_(label("Ventana del juego", 14, TARGET_CARD_H - 28, 160, size=12, secondary=True))
+        target_card.addSubview_(label("Ventana del juego", 14, TARGET_CARD_H - 28, 180, size=12, secondary=True))
         tw = NSPopUpButton.alloc().initWithFrame_(NSMakeRect(14, 8, INNER - 28 - 110, 28))
         tw.addItemWithTitle_("Foco actual")
         tw.setTarget_(ctrl)
@@ -4165,35 +5238,67 @@ class AppDelegate(NSObject):
         cfg = card(content, MARGIN, y, INNER, CFG_CARD_H)
         ctrl.cfg_card = cfg
         cfg.addSubview_(label("Configuración del modo", 14, CFG_CARD_H - 24, 180, size=12, secondary=True))
+        cfg_field_w = (INNER - 28 - 2 * GAP) / 3
+        cfg_col2_x = 14 + cfg_field_w + GAP
+        cfg_col3_x = 14 + 2 * (cfg_field_w + GAP)
         key_label = label("Tecla ataque", 14, CFG_CARD_H - 30, 100, secondary=True)
+        key_label.setHidden_(True)
         ctrl.key_label = key_label
         cfg.addSubview_(key_label)
         kp = NSPopUpButton.alloc().initWithFrame_(NSMakeRect(14, CFG_CARD_H - 58, 120, 28))
         for name, _ in KEY_OPTIONS:
             kp.addItemWithTitle_(name)
+        kp.setHidden_(True)
         ctrl.key_popup = kp
         cfg.addSubview_(kp)
 
         spell_label = label("Conjuro", 14, CFG_CARD_H - 30, 100, secondary=True)
         ctrl.spell_label = spell_label
         cfg.addSubview_(spell_label)
-        spell = field(14, CFG_CARD_H - 58, 120, DEFAULT_MANA_TEXT)
+        spell = field(14, CFG_CARD_H - 58, cfg_field_w, DEFAULT_MANA_TEXT)
         ctrl.spell_field = spell
         cfg.addSubview_(spell)
 
-        interval_label = label("Intervalo (ms)", 150, CFG_CARD_H - 30, 100, secondary=True)
+        interval_label = label("Intervalo (ms)", cfg_col2_x, CFG_CARD_H - 30, 110, secondary=True)
         ctrl.interval_label = interval_label
         cfg.addSubview_(interval_label)
-        iv = field(150, CFG_CARD_H - 58, 70, str(DEFAULT_MANA_INTERVAL_MS))
+        iv = field(cfg_col2_x, CFG_CARD_H - 58, cfg_field_w, str(DEFAULT_MANA_INTERVAL_MS))
+        iv.setTarget_(ctrl)
+        iv.setAction_("healSettingsChanged:")
         ctrl.interval_field = iv
         cfg.addSubview_(iv)
 
-        min_mana_label = label("Mana mín.", 230, CFG_CARD_H - 30, 70, secondary=True)
+        min_mana_label = label("Mana mín.", cfg_col2_x, CFG_CARD_H - 30, 110, secondary=True)
         ctrl.min_mana_label = min_mana_label
         cfg.addSubview_(min_mana_label)
-        min_mana_field = field(230, CFG_CARD_H - 58, 50, str(DEFAULT_MANA_THRESHOLD))
+        min_mana_field = field(cfg_col2_x, CFG_CARD_H - 58, cfg_field_w, str(DEFAULT_MANA_THRESHOLD))
         ctrl.min_mana_field = min_mana_field
         cfg.addSubview_(min_mana_field)
+
+        heal_spell_popup = NSPopUpButton.alloc().initWithFrame_(NSMakeRect(14, CFG_CARD_H - 58, cfg_field_w, 28))
+        for title, _value in HEAL_SPELL_OPTIONS:
+            heal_spell_popup.addItemWithTitle_(title)
+        heal_spell_popup.setTarget_(ctrl)
+        heal_spell_popup.setAction_("healSettingsChanged:")
+        heal_spell_popup.setHidden_(True)
+        cfg.addSubview_(heal_spell_popup)
+        ctrl.heal_spell_popup = heal_spell_popup
+
+        heal_min_hp_label = label("HP mín. (%)", cfg_col2_x, CFG_CARD_H - 30, 110, secondary=True)
+        heal_min_hp_label.setHidden_(True)
+        ctrl.heal_min_hp_label = heal_min_hp_label
+        cfg.addSubview_(heal_min_hp_label)
+        heal_min_hp_field = field(cfg_col2_x, CFG_CARD_H - 58, cfg_field_w, str(DEFAULT_MIN_HP_PERCENT))
+        heal_min_hp_field.setTarget_(ctrl)
+        heal_min_hp_field.setAction_("healSettingsChanged:")
+        heal_min_hp_field.setHidden_(True)
+        ctrl.heal_min_hp_field = heal_min_hp_field
+        cfg.addSubview_(heal_min_hp_field)
+
+        heal_delay_label = label("Delay (ms)", cfg_col3_x, CFG_CARD_H - 30, 110, secondary=True)
+        heal_delay_label.setHidden_(True)
+        ctrl.heal_delay_label = heal_delay_label
+        cfg.addSubview_(heal_delay_label)
 
         y -= GAP + MODE_SECTION_H
         bat = card(content, MARGIN, y, INNER, MODE_SECTION_H)
@@ -4201,6 +5306,17 @@ class AppDelegate(NSObject):
         battle_label = label("Acciones del modo", 14, MODE_SECTION_H - 22, 160, size=12, secondary=True)
         ctrl.battle_section_label = battle_label
         bat.addSubview_(battle_label)
+        auto_heal_btn = NSButton.alloc().initWithFrame_(NSMakeRect(14, MODE_SECTION_H - 78, 220, 22))
+        auto_heal_btn.setButtonType_(NSButtonTypeSwitch)
+        auto_heal_btn.setTitle_("Auto curación")
+        auto_heal_btn.setFont_(NSFont.systemFontOfSize_(11))
+        auto_heal_btn.setTarget_(ctrl)
+        auto_heal_btn.setAction_("toggleAutoHeal_:")
+        auto_heal_btn.setHidden_(True)
+        if ctrl.auto_heal_settings.enabled:
+            auto_heal_btn.setState_(1)
+        bat.addSubview_(auto_heal_btn)
+        ctrl.auto_heal_button = auto_heal_btn
         cal = label("—", 14, MODE_SECTION_H - 42, INNER - 28, size=11, secondary=True)
         ctrl.calibration_label = cal
         bat.addSubview_(cal)
@@ -4238,6 +5354,15 @@ class AppDelegate(NSObject):
             hotkeys_card.addSubview_(hk_btn)
             ctrl.hotkey_buttons.append(hk_btn)
 
+        logout_hotkey_btn = NSButton.alloc().initWithFrame_(NSMakeRect(INNER - 114, MODE_SECTION_H - 30, 100, 26))
+        logout_hotkey_btn.setTitle_("Logout")
+        logout_hotkey_btn.setBezelStyle_(NSBezelStyleRounded)
+        logout_hotkey_btn.setFont_(NSFont.boldSystemFontOfSize_(12))
+        logout_hotkey_btn.setTarget_(ctrl)
+        logout_hotkey_btn.setAction_("pressGameLogout:")
+        hotkeys_card.addSubview_(logout_hotkey_btn)
+        ctrl.hotkey_logout_button = logout_hotkey_btn
+
         btn_w = (INNER - 28 - GAP) / 2
         top_y = 50
         bottom_y = 14
@@ -4269,7 +5394,7 @@ class AppDelegate(NSObject):
         y -= GAP + FOOTER_H
         footer_card = card(content, MARGIN, y, INNER, FOOTER_H)
         ctrl.footer_card = footer_card
-        debug_btn = NSButton.alloc().initWithFrame_(NSMakeRect(14, 6, 140, 24))
+        debug_btn = NSButton.alloc().initWithFrame_(NSMakeRect(14, 6, 100, 24))
         debug_btn.setTitle_("Diagnóstico…")
         debug_btn.setBezelStyle_(NSBezelStyleRounded)
         debug_btn.setFont_(NSFont.systemFontOfSize_(11))
@@ -4278,7 +5403,16 @@ class AppDelegate(NSObject):
         footer_card.addSubview_(debug_btn)
         ctrl.open_debug_button = debug_btn
 
-        general_log_btn = NSButton.alloc().initWithFrame_(NSMakeRect(164, 6, 140, 24))
+        aim_btn = NSButton.alloc().initWithFrame_(NSMakeRect(124, 6, 108, 24))
+        aim_btn.setTitle_("AIM externo")
+        aim_btn.setBezelStyle_(NSBezelStyleRounded)
+        aim_btn.setFont_(NSFont.boldSystemFontOfSize_(11))
+        aim_btn.setTarget_(ctrl)
+        aim_btn.setAction_("showAimWindow:")
+        footer_card.addSubview_(aim_btn)
+        ctrl.open_aim_button = aim_btn
+
+        general_log_btn = NSButton.alloc().initWithFrame_(NSMakeRect(242, 6, 120, 24))
         general_log_btn.setTitle_("Log general…")
         general_log_btn.setBezelStyle_(NSBezelStyleRounded)
         general_log_btn.setFont_(NSFont.systemFontOfSize_(11))
@@ -4287,7 +5421,7 @@ class AppDelegate(NSObject):
         footer_card.addSubview_(general_log_btn)
         ctrl.open_general_log_button = general_log_btn
 
-        acc_footer = NSButton.alloc().initWithFrame_(NSMakeRect(314, 6, 110, 24))
+        acc_footer = NSButton.alloc().initWithFrame_(NSMakeRect(372, 6, 110, 24))
         acc_footer.setTitle_("Accesibilidad")
         acc_footer.setBezelStyle_(NSBezelStyleRounded)
         acc_footer.setFont_(NSFont.systemFontOfSize_(11))

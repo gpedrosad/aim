@@ -17,6 +17,7 @@ cd botramo
 ## macOS
 
 - UI nativa: `build_app.sh` → Macro Ramonia.app
+- AIM standalone: `run_aim.command` o `build_aim_app.sh` → Ramonia AIM.app
 - Auto ataque por `.cam` (teclado): funciona.
 - **Inyectar (.cam) + Frida:** bloqueado en Porting Kit → ver `tools/MACOS_PORTING_KIT.md`
 
@@ -32,3 +33,9 @@ botramo/                 ← este repo (abrís acá en Cursor)
 ```
 
 El juego (`ramonia_gl.exe` + `data/`) **no** va en el repo — lo instalás aparte en Windows.
+
+## Windows — despliegue CAM + calibración (multi-agente)
+
+Guía ultra detallada: **[WINDOWS_CAM_INJECT_AGENTES.md](../WINDOWS_CAM_INJECT_AGENTES.md)**  
+App usuario: doble clic **`Ramonia Bot.bat`** → **Calibrar y atacar**.  
+Auditoría agentes: `python windows_calibrate_check.py`

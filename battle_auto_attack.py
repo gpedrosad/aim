@@ -14,7 +14,8 @@ from client_cam_creatures import (
     VisibleCreatureTracker,
     should_track_named,
 )
-from input_sim import click_at, press_key
+from input_sim import click_at, post_mouse_event, press_key
+from inject_targets import resolve_attack_creature
 from macro_config import (
     ATTACK_MODE_AUTO,
     ATTACK_MODE_BATTLE,
@@ -24,7 +25,13 @@ from macro_config import (
     AutoAttackSettings,
     TargetWindow,
 )
-from inject_queue import enqueue_attack, inject_pending_path, inject_queue_path, read_last_command
+
+try:
+    from macro_config import ATTACK_MODE_RUNE
+except ImportError:
+    ATTACK_MODE_RUNE = "rune_target"
+from inject_queue import inject_pending_path, inject_queue_path, read_last_command
+from inject_combat import shared_combat_controller
 
 DEFAULT_AUTO_ATTACK_COOLDOWN_MS = 800
 DEFAULT_BATTLE_OFFSET_X = 730
@@ -173,6 +180,10 @@ def has_attackable_targets(tracker: VisibleCreatureTracker) -> bool:
     return bool(nearby_creatures(tracker))
 
 
+def _rune_setting(settings: AutoAttackSettings, name: str, default):
+    return getattr(settings, name, default)
+
+
 def format_auto_attack_report(
     *,
     target: TargetWindow,
@@ -187,6 +198,7 @@ def format_auto_attack_report(
         ATTACK_MODE_HOTKEY: "Hotkey (.cam, sin clic)",
         ATTACK_MODE_MAP_TILE: "Mapa (.cam → tile)",
         ATTACK_MODE_BATTLE: "Battle list (clic)",
+        ATTACK_MODE_RUNE: "Runa en objetivo (.cam)",
     }
     lines = [
         "Diagnóstico auto ataque",
@@ -203,6 +215,19 @@ def format_auto_attack_report(
         lines.append(
             f"Centro mapa: ({settings.map_center_x}, {settings.map_center_y}) · "
             f"tile={settings.tile_px}px"
+        )
+    elif settings.mode == ATTACK_MODE_RUNE:
+        lines.append(
+            f"Centro mapa: ({settings.map_center_x}, {settings.map_center_y}) · "
+            f"tile={settings.tile_px}px"
+        )
+        lines.append(
+            f"Tecla runa: código {_rune_setting(settings, 'rune_key_code', 120)} · "
+            f"delay={_rune_setting(settings, 'rune_activate_delay_ms', 60)}ms"
+        )
+        lines.append(
+            f"Requiere target battle: {'sí' if _rune_setting(settings, 'rune_require_battle_target', True) else 'no'} · "
+            f"solo jugadores: {'sí' if _rune_setting(settings, 'rune_players_only', False) else 'no'}"
         )
     elif settings.mode == ATTACK_MODE_INJECT:
         queue = inject_queue_path(cam_path)
@@ -257,10 +282,22 @@ def format_auto_attack_report(
                 )
     else:
         lines.append("Criaturas cerca: ninguna parseada en 0x6A")
-    lines.append(
-        "¿Atacaría ahora?: "
-        + ("sí" if has_attackable_targets(tracker) or not settings.require_cam_target else "no")
-    )
+    if settings.mode == ATTACK_MODE_RUNE:
+        rune_creature = resolve_attack_creature(tracker)
+        if rune_creature is not None and tracker.self_pos is not None:
+            point = map_click_point(target, tracker.self_pos, rune_creature, settings)
+            if point is not None:
+                lines.append(
+                    f"Clic runa → {rune_creature.name}: ({point[0]:.0f}, {point[1]:.0f})"
+                )
+        require_bt = _rune_setting(settings, "rune_require_battle_target", True)
+        if require_bt:
+            would_attack = tracker.battle_target_id is not None
+        else:
+            would_attack = rune_creature is not None
+    else:
+        would_attack = has_attackable_targets(tracker) or not settings.require_cam_target
+    lines.append("¿Atacaría ahora?: " + ("sí" if would_attack else "no"))
     if settings.mode == ATTACK_MODE_INJECT:
         with_id = pick_nearest_creature_with_id(tracker)
         if with_id is not None and with_id.creature_id is not None:
@@ -282,6 +319,9 @@ def format_auto_attack_report(
         lines.append("Calibrar battle: mouse sobre 1er monstruo en Battle → «Calibrar battle».")
     elif settings.mode == ATTACK_MODE_AUTO:
         lines.append("Auto requiere Screen Capture para detectar filas del panel Battle.")
+    elif settings.mode == ATTACK_MODE_RUNE:
+        lines.append("Runa: clic objetivo → tecla runa → clic tile (sin tecla de ataque).")
+        lines.append("Calibrar mapa: mouse sobre tu personaje → «Calibrar mapa».")
     return "\n".join(lines)
 
 
@@ -349,6 +389,46 @@ def _perform_map_tile_attack(
     return AutoAttackResult(
         skipped=False,
         reason=f"mapa {creature.name} ({x:.0f},{y:.0f}) Δ({creature.x - tracker.self_pos[0]},{creature.y - tracker.self_pos[1]})",
+    )
+
+
+def _perform_rune_attack(
+    *,
+    target: TargetWindow,
+    tracker: VisibleCreatureTracker,
+    settings: AutoAttackSettings,
+) -> AutoAttackResult:
+    if tracker.self_pos is None:
+        return AutoAttackResult(skipped=True, reason="sin posición 0x6D")
+    if _rune_setting(settings, "rune_require_battle_target", True) and tracker.battle_target_id is None:
+        return AutoAttackResult(skipped=True, reason="sin battle target")
+    creature = resolve_attack_creature(tracker)
+    if creature is None:
+        return AutoAttackResult(skipped=True, reason="sin criatura para runa")
+    if _rune_setting(settings, "rune_players_only", False) and not creature.is_player:
+        return AutoAttackResult(skipped=True, reason="runa solo jugadores")
+    point = map_click_point(target, tracker.self_pos, creature, settings)
+    if point is None:
+        return AutoAttackResult(skipped=True, reason="sin punto mapa")
+    x, y = point
+    blocked = _skip_unless_game_ready(target, x=x, y=y)
+    if blocked is not None:
+        return blocked
+    press_key(int(_rune_setting(settings, "rune_key_code", 120)))
+    delay_ms = max(int(_rune_setting(settings, "rune_activate_delay_ms", 60) or 60), 0)
+    if delay_ms > 0:
+        time.sleep(delay_ms / 1000.0)
+    click_at(x, y, double=False)
+    if _rune_setting(settings, "rune_return_mouse", True):
+        post_mouse_event(
+            "move",
+            float(target.x + settings.map_center_x),
+            float(target.y + settings.map_center_y),
+            click_state=0,
+        )
+    return AutoAttackResult(
+        skipped=False,
+        reason=f"runa → {creature.name} ({x:.0f},{y:.0f})",
     )
 
 
@@ -431,34 +511,48 @@ def _perform_auto_attack(
     return battle_result
 
 
+def _visual_attacking(target: TargetWindow) -> bool | None:
+    if not target.is_valid() or not screen_capture_granted():
+        return None
+    decision = _battle_vision_target(target)
+    snapshot = decision.snapshot
+    if snapshot is None:
+        return None
+    return snapshot.targeted_row is not None
+
+
 def _perform_inject_attack(
     *,
     tracker: VisibleCreatureTracker,
     cam_path: str | None,
+    target: TargetWindow | None = None,
 ) -> AutoAttackResult:
+    combat = shared_combat_controller()
+    visual = _visual_attacking(target) if target is not None and target.is_valid() else None
+    result = combat.tick(
+        tracker,
+        cam_path,
+        include_players=False,
+        visual_attacking=visual,
+    )
+    if result.injected and result.creature is not None:
+        creature = result.creature
+        cid = creature.creature_id
+        bid = resolve_battle_id(tracker)
+        bid_label = f"0x{bid:08x}" if bid is not None else "—"
+        return AutoAttackResult(
+            skipped=False,
+            reason=f"inject cid=0x{cid:08x} bid={bid_label} → {creature.name} · {result.reason}",
+        )
+    if result.phase.value == "maintain":
+        return AutoAttackResult(skipped=True, reason=result.reason)
     creature = pick_nearest_creature_with_id(tracker)
-    if creature is None or creature.creature_id is None:
+    if creature is None:
         return AutoAttackResult(
             skipped=True,
-            reason="sin creature_id (esperá 0x6B/0x6C en .cam)",
+            reason=result.reason or "sin creature_id (esperá 0x6B/0x6C en .cam)",
         )
-    battle_id = resolve_battle_id(tracker)
-    queue_path = enqueue_attack(
-        cam_path=cam_path,
-        creature_id=creature.creature_id,
-        battle_id=battle_id,
-        name=creature.name,
-        x=creature.x,
-        y=creature.y,
-        z=creature.z,
-    )
-    if queue_path is None:
-        return AutoAttackResult(skipped=True, reason="sin records/ (activa grabación CAM)")
-    bid_label = f"0x{battle_id:08x}" if battle_id is not None else "—"
-    return AutoAttackResult(
-        skipped=False,
-        reason=f"inject cid=0x{creature.creature_id:08x} bid={bid_label} → {creature.name}",
-    )
+    return AutoAttackResult(skipped=True, reason=result.reason)
 
 
 def perform_auto_attack(
@@ -478,9 +572,16 @@ def perform_auto_attack(
                     f"criaturas={len(nearby_creatures(tracker))})"
                 ),
             )
-        return _perform_inject_attack(tracker=tracker, cam_path=cam_path)
+        return _perform_inject_attack(tracker=tracker, cam_path=cam_path, target=target)
 
-    if mode != ATTACK_MODE_AUTO and settings.require_cam_target and not has_attackable_targets(tracker):
+    if mode == ATTACK_MODE_RUNE:
+        return _perform_rune_attack(target=target, tracker=tracker, settings=settings)
+
+    if (
+        mode not in (ATTACK_MODE_AUTO, ATTACK_MODE_RUNE)
+        and settings.require_cam_target
+        and not has_attackable_targets(tracker)
+    ):
         return AutoAttackResult(
             skipped=True,
             reason=(
@@ -488,7 +589,6 @@ def perform_auto_attack(
                 f"criaturas={len(nearby_creatures(tracker))})"
             ),
         )
-
     if mode == ATTACK_MODE_AUTO:
         return _perform_auto_attack(target=target, tracker=tracker, settings=settings)
     if mode == ATTACK_MODE_HOTKEY:

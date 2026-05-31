@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import macro_config  # noqa: F401
+
 from client_cam_hp import (
     OPCODE_PLAYER_STATS,
     CamStatsWatcher,
@@ -126,6 +128,14 @@ class TestIngestCamLine:
         assert stats is not None
         assert stats.mana == 60
 
+    def test_stats_from_cam_line_ignores_short_packets_by_default(self) -> None:
+        short = bytes([OPCODE_PLAYER_STATS, 0x96, 0x00, 0x96, 0x00])
+        line = cam_line("in", short)
+        assert stats_from_cam_line(line) is None
+        relaxed = stats_from_cam_line(line, require_full_packet=False)
+        assert relaxed is not None
+        assert relaxed.hp == 150
+
     def test_ignores_outgoing_and_garbage(self) -> None:
         assert ingest_cam_line(cam_line("out", make_stats_payload())) is None
         assert ingest_cam_line("garbage line") is None
@@ -218,3 +228,14 @@ class TestCamStatsWatcherPoll:
         assert status.stats.hp == 100
         assert status.stats.mana == 40
         assert watcher.current_byte_offset() == cam.stat().st_size
+
+    def test_last_stats_from_cam_file_ignores_late_short_false_positive(self, tmp_path) -> None:
+        cam = tmp_path / "mixed.cam"
+        valid = cam_line("in", make_stats_payload(hp=100, hp_max=100, mana=40, mana_max=80))
+        bogus_tail = cam_line("in", bytes.fromhex("6dd004ff040702a001001000"))
+        cam.write_text(valid + "\n" + bogus_tail + "\n", encoding="utf-8")
+
+        latest = last_stats_from_cam_file(cam)
+        assert latest is not None
+        assert latest.hp == 100
+        assert latest.mana == 40

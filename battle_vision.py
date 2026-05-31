@@ -18,6 +18,7 @@ class BattleRegion:
     width: int
     height: int
     row_height: int = 22
+    window_id: int = 0
 
     def is_valid(self) -> bool:
         return self.width > 20 and self.height > 20 and self.row_height > 8
@@ -40,7 +41,13 @@ def screen_capture_granted() -> bool:
 def target_window_region(window: TargetWindow) -> BattleRegion | None:
     if not window.is_valid():
         return None
-    return BattleRegion(x=window.x, y=window.y, width=window.width, height=window.height)
+    return BattleRegion(
+        x=window.x,
+        y=window.y,
+        width=window.width,
+        height=window.height,
+        window_id=int(window.window_id or 0),
+    )
 
 
 def capture_region(region: BattleRegion) -> tuple[bytes, int, int, int, object] | None:
@@ -167,6 +174,13 @@ def row_screen_point(region: BattleRegion, row: int, snap: BattleSnapshot | None
 
 def _capture_cgimage(region: BattleRegion):
     rect = Quartz.CGRectMake(region.x, region.y, region.width, region.height)
+    if int(region.window_id or 0) > 0:
+        return Quartz.CGWindowListCreateImage(
+            rect,
+            Quartz.kCGWindowListOptionIncludingWindow,
+            int(region.window_id),
+            Quartz.kCGWindowImageBoundsIgnoreFraming,
+        )
     return Quartz.CGWindowListCreateImage(
         rect,
         Quartz.kCGWindowListOptionOnScreenOnly,
